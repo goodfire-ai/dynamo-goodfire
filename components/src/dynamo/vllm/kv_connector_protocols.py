@@ -19,7 +19,47 @@ from __future__ import annotations
 import copy
 import uuid
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Optional, Tuple, Type
+from typing import Any, Dict, Mapping, Optional, Tuple, Type
+
+#: Key inside ``kv_transfer_params`` carrying probe monitoring state across vLLM
+#: PD disaggregation (prefill -> decode). Never exposed to clients.
+GOODFIRE_PROBE_KEY = "goodfire_probe"
+
+
+def merge_goodfire_probe_params(
+    decode_params: Optional[Dict[str, Any]],
+    prefill_response: Any,
+) -> Optional[Dict[str, Any]]:
+    """Harvest ``goodfire_probe`` from ``prefill_response.kv_transfer_params``
+    and merge it into ``decode_params`` without mutating either dict.
+
+    Returns ``decode_params`` unchanged when no ``goodfire_probe`` entry is
+    present on the prefill response.
+    """
+    prefill_kv = getattr(prefill_response, "kv_transfer_params", None)
+    if not isinstance(prefill_kv, Mapping):
+        return decode_params
+    probe_payload = prefill_kv.get(GOODFIRE_PROBE_KEY)
+    if probe_payload is None:
+        return decode_params
+    if decode_params is None:
+        return {GOODFIRE_PROBE_KEY: probe_payload}
+    if GOODFIRE_PROBE_KEY in decode_params:
+        return decode_params
+    return {**decode_params, GOODFIRE_PROBE_KEY: probe_payload}
+
+
+def strip_goodfire_probe_params(kv_transfer_params: Any) -> Any:
+    """Remove ``goodfire_probe`` from ``kv_transfer_params`` before returning it
+    to a client. Returns ``None`` if ``goodfire_probe`` was the only key."""
+    if not isinstance(kv_transfer_params, Mapping):
+        return kv_transfer_params
+    if GOODFIRE_PROBE_KEY not in kv_transfer_params:
+        return kv_transfer_params
+    cleaned = {
+        k: v for k, v in kv_transfer_params.items() if k != GOODFIRE_PROBE_KEY
+    }
+    return cleaned or None
 
 
 class KvConnectorProtocol(ABC):
@@ -102,7 +142,7 @@ class MooncakeConnectorProtocol(KvConnectorProtocol):
         self, prefill_response: Any
     ) -> Optional[Dict[str, Any]]:
         host, port = self._get_bootstrap_addr(self._vllm_config)
-        return {
+        params: Dict[str, Any] = {
             "do_remote_decode": False,
             "do_remote_prefill": True,
             "transfer_id": self._transfer_id,
@@ -110,6 +150,7 @@ class MooncakeConnectorProtocol(KvConnectorProtocol):
             "remote_bootstrap_addr": f"http://{host}:{port}",
             "remote_engine_id": self._vllm_config.kv_transfer_config.engine_id,
         }
+        return merge_goodfire_probe_params(params, prefill_response)
 
 
 class LMCacheMPConnectorProtocol(KvConnectorProtocol):
@@ -128,7 +169,7 @@ class LMCacheMPConnectorProtocol(KvConnectorProtocol):
     ) -> Optional[Dict[str, Any]]:
         # Empty, not None: the prefill router requires the
         # disaggregated_params envelope in the prefill response.
-        return {}
+        return merge_goodfire_probe_params({}, prefill_response)
 
 
 # Keyed by ``KVTransferConfig.kv_connector``. One entry per connector.

@@ -164,6 +164,13 @@ async fn run_with_router_plugins(
     plugins: RouterPluginBuilder,
 ) -> anyhow::Result<()> {
     let local_model = engine_config.local_model();
+    let monitor_state = local_model
+        .monitor_rules_path()
+        .map(crate::monitor::MonitorState::from_file)
+        .transpose()?;
+    if monitor_state.is_some() {
+        crate::monitor::MonitorState::validate_startup_constraints(local_model.migration_limit())?;
+    }
     let mut http_service_builder = match (
         local_model.tls_cert_path(),
         local_model.tls_key_path(),
@@ -213,7 +220,8 @@ async fn run_with_router_plugins(
         .metrics_config(local_model.metrics_config().clone())
         .migration_limit(local_model.migration_limit())
         .batch_gateway_url(local_model.batch_gateway_url().map(str::to_owned))
-        .frontend_api_config(local_model.frontend_api_config().clone());
+        .frontend_api_config(local_model.frontend_api_config().clone())
+        .monitor_state(monitor_state.clone());
     // Share the DRT's metrics registry: the HTTP service attaches its own
     // registry to it, so the DRT's OTLP export includes the frontend's metrics,
     // and /metrics (default port 8000) serves the merged tree, including
@@ -273,6 +281,7 @@ async fn run_with_router_plugins(
                 generate_engine_capabilities,
                 systemone_enabled,
                 plugins,
+                monitor_state.clone(),
             )
             .await?;
             http_service
@@ -283,7 +292,15 @@ async fn run_with_router_plugins(
             let manager = http_service.model_manager();
             let checksum = model.card().mdcsum();
             manager.add_completions_model(model.display_name(), checksum, engine.clone())?;
-            manager.add_chat_completions_model(model.display_name(), checksum, engine)?;
+            let chat_engine: crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine =
+                match &monitor_state {
+                    Some(monitor) => Arc::new(crate::monitor::MonitoredChatEngine::new(
+                        engine,
+                        monitor.clone(),
+                    )),
+                    None => engine,
+                };
+            manager.add_chat_completions_model(model.display_name(), checksum, chat_engine)?;
 
             enable_in_process_model_endpoints(&http_service)?;
             http_service
@@ -303,7 +320,15 @@ async fn run_with_router_plugins(
                 NvCreateChatCompletionStreamResponse,
             >(model.card(), inner_engine.clone(), tokenizer.clone())
             .await?;
-            manager.add_chat_completions_model(model.display_name(), checksum, chat_pipeline)?;
+            let chat_engine: crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine =
+                match &monitor_state {
+                    Some(monitor) => Arc::new(crate::monitor::MonitoredChatEngine::new(
+                        chat_pipeline,
+                        monitor.clone(),
+                    )),
+                    None => chat_pipeline,
+                };
+            manager.add_chat_completions_model(model.display_name(), checksum, chat_engine)?;
 
             let cmpl_pipeline =
                 common::build_completions_pipeline(model.card(), inner_engine, tokenizer)?;
@@ -361,6 +386,7 @@ async fn run_watcher(
     generate_engine_capabilities: Vec<&'static str>,
     systemone_enabled: bool,
     plugins: RouterPluginBuilder,
+    monitor_state: Option<Arc<crate::monitor::MonitorState>>,
 ) -> anyhow::Result<()> {
     // Start the LoRA allocation controller when LoRA serving is enabled. The
     // controller itself is additionally gated on the allocation config
@@ -386,6 +412,7 @@ async fn run_watcher(
     watch_obj.set_tokenizer_fallback_enabled(tokenizer_fallback_enabled);
     watch_obj.set_generate_engine_capabilities(generate_engine_capabilities);
     watch_obj.set_systemone_enabled(systemone_enabled);
+    watch_obj.set_monitor_state(monitor_state);
     tracing::debug!("Waiting for remote model");
     let discovery = runtime.discovery();
     let discovery_stream = discovery

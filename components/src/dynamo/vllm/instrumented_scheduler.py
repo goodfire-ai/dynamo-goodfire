@@ -130,7 +130,15 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
 )
 from vllm.v1.engine.core import EngineCore
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import MambaSpec
+
+try:
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+except ImportError:
+    # vLLM 0.34.1rc0 unified FullAttentionSpec and SlidingWindowSpec into AttentionSpec.
+    from vllm.v1.kv_cache_interface import AttentionSpec as FullAttentionSpec
+
+    SlidingWindowSpec = FullAttentionSpec
 from vllm.v1.request import Request, RequestStatus
 
 from dynamo.common.forward_pass_metrics import (
@@ -6240,7 +6248,13 @@ class InstrumentedScheduler(AsyncScheduler):
         ]
 
         def finite_window(spec) -> bool:
-            return isinstance(spec, SlidingWindowSpec) and spec.sliding_window > 0
+            if not isinstance(spec, SlidingWindowSpec):
+                return False
+            sliding_window = getattr(spec, "sliding_window", None)
+            if sliding_window is not None:
+                return sliding_window > 0
+            reach = getattr(spec, "sliding_window_reach", None)
+            return bool(callable(reach) and reach() > 0)
 
         return (
             not self._bench_random_kda

@@ -204,6 +204,7 @@ pub struct State {
     systemone_max_inflight_branches: usize,
     systemone_max_input_tokens: usize,
     systemone_request_timeout: Duration,
+    monitor_state: Option<Arc<crate::monitor::MonitorState>>,
 }
 
 const DEFAULT_SYSTEMONE_MAX_INFLIGHT_BRANCHES: usize = 256;
@@ -265,6 +266,7 @@ struct StateConfig {
     sse_keep_alive: Option<Duration>,
     streaming_backend_error_check: BackendErrorCheck,
     migration_limit: u32,
+    monitor_state: Option<Arc<crate::monitor::MonitorState>>,
 }
 
 fn parse_sse_keep_alive(value: Result<String, std::env::VarError>) -> Option<Duration> {
@@ -539,7 +541,16 @@ impl State {
                 300,
                 MAX_SYSTEMONE_REQUEST_TIMEOUT_SECS,
             ) as u64),
+            monitor_state: config.monitor_state,
         }
+    }
+
+    pub fn monitor_enabled(&self) -> bool {
+        self.monitor_state.is_some()
+    }
+
+    pub fn monitor_state(&self) -> Option<&Arc<crate::monitor::MonitorState>> {
+        self.monitor_state.as_ref()
     }
 
     /// Get the Prometheus [`Metrics`] object which tracks request counts and inflight requests
@@ -922,6 +933,14 @@ pub struct HttpServiceConfig {
     /// explicitly.
     #[builder(default = "BackendErrorCheck::from_env()")]
     streaming_backend_error_check: BackendErrorCheck,
+
+    /// Pre-built probe monitor state (`--monitor-rules`).
+    #[builder(default = "None")]
+    monitor_state: Option<Arc<crate::monitor::MonitorState>>,
+
+    /// Path to `--monitor-rules` TOML file when `monitor_state` is not supplied directly.
+    #[builder(default = "None")]
+    monitor_rules_path: Option<PathBuf>,
 }
 
 fn default_rl_port() -> u16 {
@@ -961,6 +980,11 @@ impl HttpService {
 
     pub fn state(&self) -> &State {
         Arc::as_ref(&self.state)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn router(&self) -> axum::Router {
+        self.router.clone()
     }
 
     pub fn model_manager(&self) -> &ModelManager {
@@ -1331,6 +1355,14 @@ impl HttpServiceConfigBuilder {
         // builder flag can also force it off (e.g. tests), and wins.
         let nvext_enabled =
             config.enable_nvext && !env_is_truthy(env_llm::DYN_DISABLE_FRONTEND_NVEXT);
+        let monitor_state = match (config.monitor_state, config.monitor_rules_path) {
+            (Some(state), _) => Some(state),
+            (None, Some(path)) => Some(crate::monitor::MonitorState::from_file(path)?),
+            (None, None) => None,
+        };
+        if monitor_state.is_some() {
+            crate::monitor::MonitorState::validate_startup_constraints(config.migration_limit)?;
+        }
         let state = Arc::new(State::new(
             model_manager,
             discovery_client,
@@ -1344,6 +1376,7 @@ impl HttpServiceConfigBuilder {
                 sse_keep_alive: config.sse_keep_alive,
                 streaming_backend_error_check: config.streaming_backend_error_check,
                 migration_limit: config.migration_limit,
+                monitor_state,
             },
         ));
         state
@@ -1803,6 +1836,18 @@ impl HttpServiceConfigBuilder {
                 move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
                     let state: Arc<State> = state_route.clone();
                     async move {
+                        if state.monitor_enabled()
+                            && !matches!(
+                                endpoint_type,
+                                EndpointType::Chat
+                                    | EndpointType::Responses
+                                    | EndpointType::AnthropicMessages
+                            )
+                        {
+                            return Ok(crate::monitor::route_not_monitored_response(
+                                req.uri().path(),
+                            ));
+                        }
                         // Check if the endpoint is enabled
                         let enabled = state.flags.get(&endpoint_type);
                         if enabled {

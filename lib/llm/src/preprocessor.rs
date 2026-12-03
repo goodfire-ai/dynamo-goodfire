@@ -1852,12 +1852,30 @@ fn apply_upstream_elapsed(context: &PipelineContext<()>, tracker: Option<&Reques
     }
 }
 
+fn attach_monitoring_from_context(
+    request: &mut PreprocessedRequest,
+    context: &PipelineContext<()>,
+) {
+    let Ok(Some(monitoring)) =
+        context.get_optional::<serde_json::Value>(crate::monitor::MONITORING_REQUEST_CONTEXT_KEY)
+    else {
+        return;
+    };
+    let extra_args = request
+        .extra_args
+        .get_or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if let Some(obj) = extra_args.as_object_mut() {
+        obj.insert("monitoring".to_string(), monitoring.as_ref().clone());
+    }
+}
+
 fn attach_request_context_metadata(
     request: &mut PreprocessedRequest,
     context: &PipelineContext<()>,
 ) {
     attach_agent_context_from_context(request, context);
     attach_image_cache_scope_from_context(request, context);
+    attach_monitoring_from_context(request, context);
 }
 
 fn validate_custom_kind(kind: &str) -> Result<()> {
@@ -7135,6 +7153,7 @@ impl OpenAIPreprocessor {
             prompt_logprobs: Option<Arc<crate::protocols::common::llm_backend::PromptLogprobs>>,
             logprobs: std::collections::BTreeMap<u32, dynamo_protocols::types::ChatChoiceLogprobs>,
             response_template: Option<dynamo_protocols::types::CreateChatCompletionStreamResponse>,
+            monitoring: Option<serde_json::Value>,
         }
         let pending = Arc::new(Mutex::new(PendingDynamoMetadata::default()));
         let pending_in = Arc::clone(&pending);
@@ -7191,6 +7210,7 @@ impl OpenAIPreprocessor {
                 nv.llm_metrics.is_some()
                     || nv.nvext.is_some()
                     || nv.prompt_logprobs.is_some()
+                    || nv.monitor.is_some()
                     || nv.inner.choices.iter().any(|choice| choice.logprobs.is_some())
             });
             if has_metadata {
@@ -7217,6 +7237,10 @@ impl OpenAIPreprocessor {
                         p.metrics_template = Some(metrics);
                     }
                     merge_response_nvext(&mut p.nvext, nv.nvext.take());
+                    crate::monitor::merge_monitoring_values(
+                        &mut p.monitoring,
+                        nv.monitor.take().and_then(|m| m.monitoring),
+                    );
                     if let Some(prompt_logprobs) = nv.prompt_logprobs.take() {
                         p.prompt_logprobs = Some(prompt_logprobs);
                     }
@@ -7347,29 +7371,35 @@ impl OpenAIPreprocessor {
             let has_choices = a.data.as_ref().is_some_and(|data| !data.choices.is_empty());
             let is_payload_usage = a.event.as_deref() == Some(ANNOTATION_PAYLOAD_USAGE);
             let mut prompt_logprobs = None;
-            let (llm_metrics, nvext) = a.data.as_mut().map_or((None, None), |data| {
-                let mut p = pending_out
-                    .lock()
-                    .expect("jail Dynamo metadata buffer poisoned");
-                // The jail yields everything for one input before it reads the
-                // next, so a queue holds only scores up to this output.
-                for choice in &mut data.choices {
-                    choice.logprobs = p.logprobs.remove(&choice.index);
-                }
-                let chunk_tokens = p.chunk_tokens;
-                p.chunk_tokens = 0;
-                let metrics = p.metrics_template.take().map(|mut metrics| {
-                    metrics.chunk_tokens = chunk_tokens;
-                    metrics
+            let (llm_metrics, nvext, monitor) =
+                a.data.as_mut().map_or((None, None, None), |data| {
+                    let mut p = pending_out
+                        .lock()
+                        .expect("jail Dynamo metadata buffer poisoned");
+                    // The jail yields everything for one input before it reads the
+                    // next, so a queue holds only scores up to this output.
+                    for choice in &mut data.choices {
+                        choice.logprobs = p.logprobs.remove(&choice.index);
+                    }
+                    let chunk_tokens = p.chunk_tokens;
+                    p.chunk_tokens = 0;
+                    let metrics = p.metrics_template.take().map(|mut metrics| {
+                        metrics.chunk_tokens = chunk_tokens;
+                        metrics
+                    });
+                    let (nvext, monitor) = if has_choices && !is_payload_usage {
+                        prompt_logprobs = p.prompt_logprobs.take();
+                        (
+                            p.nvext.take(),
+                            p.monitoring
+                                .take()
+                                .map(crate::protocols::openai::chat_completions::MonitorChunkData::from_monitoring),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    (metrics, nvext, monitor)
                 });
-                let nvext = if has_choices && !is_payload_usage {
-                    prompt_logprobs = p.prompt_logprobs.take();
-                    p.nvext.take()
-                } else {
-                    None
-                };
-                (metrics, nvext)
-            });
             let mut nv_chunk = Annotated {
                 data: a.data.map(|inner| NvCreateChatCompletionStreamResponse {
                     message_boundary: None,
@@ -7379,6 +7409,7 @@ impl OpenAIPreprocessor {
                     llm_metrics,
                     tool_call_completion: Vec::new(),
                     model_eos: Vec::new(),
+                    monitor,
                 }),
                 id: a.id,
                 event: a.event,
@@ -7504,6 +7535,10 @@ impl OpenAIPreprocessor {
                 });
                 let nvext = p.nvext.take();
                 let prompt_logprobs = p.prompt_logprobs.take();
+                let monitor = p
+                    .monitoring
+                    .take()
+                    .map(crate::protocols::openai::chat_completions::MonitorChunkData::from_monitoring);
                 // Scores for text the jail consumed after a choice's last delta.
                 // Each carrier adds only the scores, never content or a finish.
                 let choices: Vec<_> = std::mem::take(&mut p.logprobs)
@@ -7517,6 +7552,7 @@ impl OpenAIPreprocessor {
                 if llm_metrics.is_none()
                     && nvext.is_none()
                     && prompt_logprobs.is_none()
+                    && monitor.is_none()
                     && choices.is_empty()
                 {
                     None
@@ -7532,6 +7568,7 @@ impl OpenAIPreprocessor {
                                 llm_metrics,
                                 tool_call_completion: Vec::new(),
                                 model_eos: Vec::new(),
+                                monitor,
                             }),
                             id: None,
                             event: None,
@@ -13040,6 +13077,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         })
     }
 

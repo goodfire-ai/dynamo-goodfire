@@ -3,6 +3,7 @@
 
 import asyncio
 import logging
+import os
 from collections.abc import AsyncIterator
 from typing import Any, AsyncGenerator, Dict, Optional
 
@@ -10,10 +11,19 @@ import sglang as sgl
 
 from dynamo._core import Context
 from dynamo.common.backend import logprobs as _shared_logprobs
+from dynamo.common.monitoring import (
+    load_worker_mmp_config,
+    resolve_worker_probe_names,
+    start_prefill_monitoring,
+)
 from dynamo.health_check import HEALTH_CHECK_KEY
+from dynamo.llm.exceptions import InvalidArgument
 from dynamo.sglang._compat import (
+    async_generate_with_mmp_monitors,
     cache_salt_kwargs,
+    filter_supported_async_generate_kwargs,
     require_reasoning_kwargs,
+    resolved_server_args,
     routed_dp_rank_kwargs,
 )
 from dynamo.sglang._disagg import validate_disagg_parallel_sampling
@@ -83,6 +93,29 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         # Prefill samples the first output token, so it needs the same defaults
         # as decode.
         self._default_sampling_params = _model_default_sampling_params(self.engine)
+        effective_server_args = resolved_server_args(self.config.server_args)
+        raw_mmp_config = getattr(effective_server_args, "mmp_config", None)
+        raw_probe_manifest = getattr(effective_server_args, "probe_manifest", None)
+        mmp_config_path = (
+            os.fspath(raw_mmp_config)
+            if isinstance(raw_mmp_config, (str, os.PathLike))
+            else None
+        )
+        probe_manifest_path = (
+            os.fspath(raw_probe_manifest)
+            if isinstance(raw_probe_manifest, (str, os.PathLike))
+            else None
+        )
+        self._probe_names = (
+            resolve_worker_probe_names(probe_manifest_path, engine=self.engine)
+            if mmp_config_path is not None
+            else None
+        )
+        self._mmp_config = load_worker_mmp_config(
+            mmp_config_path,
+            probe_manifest_path,
+            probe_names=self._probe_names,
+        )
         logging.info(
             f"Prefill worker handler initialized - bootstrap host: {self.bootstrap_host}, bootstrap port: {self.bootstrap_port}"
         )
@@ -261,29 +294,80 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             logprob_kwargs = _shared_logprobs.build_sglang_logprob_kwargs(
                 {"logprobs": output_options.get("logprobs")},
             )
-            results = await self.engine.async_generate(
+            probe_kwargs: Dict[str, Any] = {}
+            prompt_monitor_names: list[str] | None = None
+            if not inner_request.get(HEALTH_CHECK_KEY):
+                mmp_config = getattr(self, "_mmp_config", None)
+                supports_prompt_reduction = mmp_config is not None and bool(
+                    filter_supported_async_generate_kwargs(
+                        self.engine, {"reduce_prompt_probe_scores": True}
+                    )
+                )
+                try:
+                    prefill_monitor = start_prefill_monitoring(
+                        mmp_config,
+                        inner_request,
+                        n=sampling_params.get("n"),
+                        probe_names=getattr(self, "_probe_names", None),
+                        allow_prompt_reduction=supports_prompt_reduction,
+                    )
+                except ValueError as exc:
+                    raise InvalidArgument(str(exc)) from exc
+                if prefill_monitor is not None:
+                    prompt_monitor_names = prefill_monitor.prompt_monitor_names
+                    requested_probe_kwargs: Dict[str, Any] = {
+                        "return_probe_scores": prefill_monitor.return_probe_scores,
+                        "return_prompt_probe_scores": prefill_monitor.return_prompt_probe_scores,
+                        "reduce_prompt_probe_scores": prefill_monitor.reduce_prompt_probe_scores,
+                    }
+                    if prompt_monitor_names is not None:
+                        requested_probe_kwargs["mmp_monitor_names"] = (
+                            prompt_monitor_names
+                        )
+                    probe_kwargs = filter_supported_async_generate_kwargs(
+                        self.engine,
+                        requested_probe_kwargs,
+                    )
+                    if "return_probe_scores" not in probe_kwargs:
+                        raise InvalidArgument(
+                            "installed SGLang Engine.async_generate does not support "
+                            "return_probe_scores"
+                        )
+            generate_kwargs: Dict[str, Any] = {
                 **input_param,
                 **logprob_kwargs,
+                **probe_kwargs,
                 **mm_kwargs,
                 **cache_salt_kwargs(self.engine, request_cache_salt(inner_request)),
-                sampling_params=sampling_params,
-                stream=True,
+                "sampling_params": sampling_params,
+                "stream": True,
                 **require_reasoning_kwargs(
                     self.engine,
                     inner_request,
                     thinking_budget_requested=has_thinking_budget,
                 ),
-                bootstrap_host=bootstrap_host,
-                bootstrap_port=bootstrap_port,
-                bootstrap_room=bootstrap_room,
-                external_trace_header=trace_header,
-                rid=sglang_request_id,
+                "bootstrap_host": bootstrap_host,
+                "bootstrap_port": bootstrap_port,
+                "bootstrap_room": bootstrap_room,
+                "external_trace_header": trace_header,
+                "rid": sglang_request_id,
                 **routed_dp_rank_kwargs(self.engine, dp_rank),
-                lora_path=lora_path,
+                "lora_path": lora_path,
                 **priority_kwargs,
                 **agent_session_kwargs(self.engine, inner_request),
                 **kv_hint_kwargs(self.engine, inner_request),
-            )
+            }
+            if (
+                prompt_monitor_names is not None
+                and "mmp_monitor_names" not in probe_kwargs
+            ):
+                results = async_generate_with_mmp_monitors(
+                    self.engine,
+                    mmp_monitor_names=prompt_monitor_names,
+                    **generate_kwargs,
+                )
+            else:
+                results = await self.engine.async_generate(**generate_kwargs)
         if inner_request.get(HEALTH_CHECK_KEY):
             # Canary: stream engine output so the Rust canary sees scheduler output.
             # No _cancellation_monitor — probe is bounded (max_tokens=1, FAKE_BOOTSTRAP_HOST).

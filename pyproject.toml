@@ -97,6 +97,11 @@ profiling = [
     "nvtx>=0.2.14,<0.3",
 ]
 
+# Goodfire probe monitoring (--probe-manifest / --mmp-config).
+probes = [
+    "goodfire-inference[hf] @ git+https://github.com/goodfire-ai/goodfire-inference.git@7d9140a1ffc787af5e59f303437c4ea2d612d9bd",
+]
+
 [tool.uv]
 # Some backend extras have incompatible transitive dependency requirements.
 # Each conflict below identifies the dependency that prevents co-installation.

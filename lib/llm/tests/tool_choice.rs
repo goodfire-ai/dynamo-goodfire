@@ -48,6 +48,7 @@ fn drive_moved_jail(
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                monitor: None,
             })
         })
 }
@@ -532,6 +533,7 @@ fn make_text_chunk(
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        monitor: None,
     }
 }
 
@@ -679,6 +681,7 @@ async fn apply_structural_tag_jail_with_parser_and_choice(
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         })
     })
     .collect()

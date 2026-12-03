@@ -968,6 +968,9 @@ where
                 if !is_last {
                     data.inner.usage = None;
                     data.nvext = None;
+                    if data.monitor.is_some() {
+                        data.monitor = Some(super::MonitorChunkData::empty_monitoring());
+                    }
                 }
                 if position != llm_metrics_position {
                     data.llm_metrics = None;
@@ -1075,6 +1078,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         };
         Annotated {
             data: Some(response),

@@ -15,6 +15,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+> [!NOTE]
+> **This is Goodfire's fork of [NVIDIA Dynamo](https://github.com/ai-dynamo/dynamo)**, based on upstream commit [`9df376240c`](https://github.com/ai-dynamo/dynamo/commit/9df376240cec718f3ea733a64461df2dbf99ae83).
+> Goodfire added probe monitoring for SGLang and vLLM workers, aggregated and prefill/decode. The workers score probes with [goodfire-inference](https://github.com/goodfire-ai/goodfire-inference), and the frontend applies monitoring rules with [goodfire-monitor](https://github.com/goodfire-ai/goodfire-monitor).
+> Goodfire changed some upstream files to add this. Setup is in [Goodfire Probe Monitoring](GOODFIRE_MONITORING.md).
+
 ![Dynamo banner](./docs/fern/assets/img/dynamo-frontpage-banner.png)
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-76B900.svg)](https://opensource.org/licenses/Apache-2.0)

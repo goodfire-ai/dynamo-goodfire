@@ -4274,6 +4274,7 @@ mod tests {
             },
             prompt_logprobs: None,
             nvext: None,
+            monitor_output: None,
         };
 
         let wrapped =
@@ -4337,6 +4338,7 @@ mod tests {
             },
             prompt_logprobs: None,
             nvext: None,
+            monitor_output: None,
         };
 
         let mut params = requested_reasoning_params();
@@ -4413,6 +4415,7 @@ mod tests {
             },
             prompt_logprobs: None,
             nvext: None,
+            monitor_output: None,
         };
         let params = ResponseParams {
             tools: Some(
@@ -4623,6 +4626,7 @@ mod tests {
             },
             prompt_logprobs: None,
             nvext: None,
+            monitor_output: None,
         };
 
         let resp = chat_completion_to_response(chat_resp, &params, None).unwrap();
@@ -4661,6 +4665,7 @@ mod tests {
             },
             prompt_logprobs: None,
             nvext: None,
+            monitor_output: None,
         };
 
         let resp = chat_completion_to_response(chat_resp, &params, None).unwrap();
@@ -4691,6 +4696,7 @@ mod tests {
             },
             prompt_logprobs: None,
             nvext: None,
+            monitor_output: None,
         };
 
         let resp = chat_completion_to_response(chat_resp, &params, None).unwrap();
@@ -4718,6 +4724,7 @@ mod tests {
             },
             prompt_logprobs: None,
             nvext: None,
+            monitor_output: None,
         };
 
         let resp = chat_completion_to_response(chat_resp, &params, None).unwrap();
@@ -4886,6 +4893,7 @@ mod tests {
             },
             prompt_logprobs: None,
             nvext: None,
+            monitor_output: None,
         }
     }
 

@@ -441,6 +441,60 @@ def filter_supported_async_generate_kwargs(
     return {key: value for key, value in kwargs.items() if key in supported_kwarg_names}
 
 
+def async_generate_with_mmp_monitors(
+    engine: Any,
+    *,
+    mmp_monitor_names: list[str],
+    **kwargs: Any,
+) -> Any:
+    """Dispatch a streaming generate request carrying ``mmp_monitor_names`` via
+    ``GenerateReqInput`` when ``Engine.async_generate`` omits that parameter.
+
+    SGLang's ``GenerateReqInput`` and ``TokenizerManager.generate_request``
+    accept ``mmp_monitor_names`` for PD prefill local prompt-monitor evaluation
+    and ``MetadataBuffers`` handoff even on SGLang builds whose
+    ``Engine.async_generate`` wrapper does not expose the keyword argument.
+    Raises ``InvalidArgument`` when the installed SGLang build cannot carry
+    ``mmp_monitor_names`` so prompt monitors fail closed rather than silently
+    being skipped.
+    """
+    tokenizer_manager = getattr(engine, "tokenizer_manager", None)
+    generate_request = getattr(tokenizer_manager, "generate_request", None)
+    if not callable(generate_request):
+        raise InvalidArgument(
+            "installed SGLang engine does not support mmp_monitor_names "
+            "for disaggregated prefill prompt monitoring"
+        )
+    try:
+        from sglang.srt.managers.io_struct import GenerateReqInput
+    except ImportError as exc:
+        raise InvalidArgument(
+            "installed SGLang build does not expose GenerateReqInput for "
+            "mmp_monitor_names"
+        ) from exc
+
+    fields = getattr(GenerateReqInput, "__dataclass_fields__", None)
+    if not fields or "mmp_monitor_names" not in fields:
+        raise InvalidArgument(
+            "installed SGLang GenerateReqInput does not support "
+            "mmp_monitor_names for disaggregated prefill prompt monitoring"
+        )
+
+    req_kwargs = dict(kwargs)
+    if "prompt" in req_kwargs:
+        req_kwargs["text"] = req_kwargs.pop("prompt")
+    if "data_parallel_rank" in req_kwargs and "routed_dp_rank" not in req_kwargs:
+        req_kwargs["routed_dp_rank"] = req_kwargs.pop("data_parallel_rank")
+    resolve_dp = getattr(engine, "_resolve_routed_dp_rank", None)
+    if callable(resolve_dp) and "routed_dp_rank" in req_kwargs:
+        req_kwargs["routed_dp_rank"] = resolve_dp(req_kwargs["routed_dp_rank"])
+    req_kwargs["mmp_monitor_names"] = list(mmp_monitor_names)
+
+    filtered = {key: value for key, value in req_kwargs.items() if key in fields}
+    obj = GenerateReqInput(**filtered)
+    return generate_request(obj, None)
+
+
 def sglang_has_wide_mm_pad_values() -> bool:
     """Detect the wide event-token format introduced by sglang#43043.
 
@@ -698,6 +752,7 @@ def diffusers_text_encoder_precision_kwargs(kwargs: dict[str, Any]) -> dict[str,
 __all__ = [
     "ConfigArgumentMerger",
     "add_sglang_cli_compat",
+    "async_generate_with_mmp_monitors",
     "cache_salt_kwargs",
     "diffusers_text_encoder_precision_kwargs",
     "filter_supported_async_generate_kwargs",

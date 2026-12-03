@@ -171,6 +171,8 @@ pub struct DeltaAggregator {
     nvext: Option<serde_json::Value>,
     /// Prompt logprobs captured from the terminal chunk.
     prompt_logprobs: Option<Arc<crate::protocols::common::llm_backend::PromptLogprobs>>,
+    /// Exposed monitor scores/decisions captured from the finish chunk.
+    monitor_output: Option<Box<super::MonitorResponseOutput>>,
 }
 
 /// Represents the accumulated state of a single chat choice during streaming aggregation.
@@ -443,6 +445,7 @@ impl DeltaAggregator {
             service_tier: None,
             nvext: None,
             prompt_logprobs: None,
+            monitor_output: None,
         }
     }
 
@@ -575,6 +578,19 @@ impl DeltaAggregator {
                     }
                     if let Some(prompt_logprobs) = delta.prompt_logprobs {
                         aggregator.prompt_logprobs = Some(prompt_logprobs);
+                    }
+                    if let Some(monitor) = delta.monitor {
+                        if monitor.scores.is_some() || monitor.decisions.is_some() {
+                            let out = aggregator
+                                .monitor_output
+                                .get_or_insert_with(|| Box::new(super::MonitorResponseOutput::default()));
+                            if let Some(scores) = monitor.scores {
+                                out.scores = Some(scores);
+                            }
+                            if let Some(decisions) = monitor.decisions {
+                                out.decisions = Some(decisions);
+                            }
+                        }
                     }
 
                     // Aggregate choices incrementally.
@@ -1028,6 +1044,7 @@ impl DeltaAggregator {
             },
             prompt_logprobs: aggregator.prompt_logprobs,
             nvext: aggregator.nvext,
+            monitor_output: aggregator.monitor_output,
         };
 
         Ok(response)
@@ -1439,6 +1456,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         };
 
         Annotated {
@@ -1491,6 +1509,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         };
         Annotated {
             data: Some(data),
@@ -1616,6 +1635,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         };
         let annotated = Annotated {
             data: Some(data),
@@ -1678,6 +1698,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         };
         Annotated {
             data: Some(data),
@@ -2338,6 +2359,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         };
 
         // Wrap it in Annotated and create a stream

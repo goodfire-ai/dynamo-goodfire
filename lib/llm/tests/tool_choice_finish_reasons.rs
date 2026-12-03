@@ -108,6 +108,7 @@ async fn apply_jail_transformation(
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        monitor: None,
     }
 }
 

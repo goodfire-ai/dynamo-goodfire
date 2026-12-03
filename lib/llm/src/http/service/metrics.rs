@@ -801,6 +801,7 @@ mod tests {
             }),
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         };
         let annotated = crate::types::Annotated::from_data(data);
 
@@ -1510,6 +1511,7 @@ mod tests {
                     llm_metrics: None,
                     tool_call_completion: Vec::new(),
                     model_eos: Vec::new(),
+                    monitor: None,
                 },
             ),
             event: None,
@@ -1827,6 +1829,7 @@ mod tests {
                 prompt_logprobs: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                monitor: None,
             };
             Annotated {
                 data: Some(response),

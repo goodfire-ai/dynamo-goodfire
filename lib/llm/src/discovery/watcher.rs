@@ -223,6 +223,7 @@ pub struct ModelWatcher {
     generate_engine_capabilities: Vec<&'static str>,
     systemone_enabled: bool,
     plugins: RouterPluginBuilder,
+    monitor_state: Option<Arc<crate::monitor::MonitorState>>,
 }
 
 pub(crate) struct PreparedWorkerSet {
@@ -336,7 +337,12 @@ impl ModelWatcher {
             generate_engine_capabilities: Vec::new(),
             systemone_enabled: false,
             plugins,
+            monitor_state: None,
         }
+    }
+
+    pub fn set_monitor_state(&mut self, monitor_state: Option<Arc<crate::monitor::MonitorState>>) {
+        self.monitor_state = monitor_state;
     }
 
     pub fn set_notify_on_model_update(&mut self, tx: Sender<ModelUpdate>) {
@@ -862,6 +868,14 @@ impl ModelWatcher {
                     );
                 };
                 if let Some(chat_engine) = chat_engine {
+                    let chat_engine = match &self.monitor_state {
+                        Some(monitor) => Arc::new(crate::monitor::MonitoredChatEngine::new(
+                            chat_engine,
+                            monitor.clone(),
+                        ))
+                            as crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine,
+                        None => chat_engine,
+                    };
                     worker_set.chat_engine = Some(chat_engine);
                     tracing::info!("Chat completions is ready");
                 }

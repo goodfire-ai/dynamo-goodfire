@@ -3683,7 +3683,12 @@ fn carries_generated_token(resp: &NvCreateChatCompletionStreamResponse) -> bool 
 
 /// Empty stream chunk produced by multi-byte token assembly (e.g. emoji).
 fn is_empty_stream_response(resp: &NvCreateChatCompletionStreamResponse) -> bool {
-    if resp.nvext.is_some() {
+    if resp.nvext.is_some()
+        || resp
+            .monitor
+            .as_deref()
+            .is_some_and(|m| m.has_exposed_fields())
+    {
         return false;
     }
     resp.inner.usage.is_none()
@@ -4377,6 +4382,14 @@ async fn chat_completions(
         parsing_options.tool_call_parser.as_deref(),
         parsing_options.reasoning_parser.as_deref(),
     );
+
+    // When monitor rules are active, drop any client-supplied `requested_monitors`
+    // before unknown-field validation so clients cannot override rule monitors.
+    if state.monitor_enabled() {
+        request
+            .unsupported_fields
+            .remove(crate::monitor::REQUESTED_MONITORS_FIELD);
+    }
 
     // Handle Rest of Validation Errors
     let max_top_logprobs = request_max_logprobs(&state, &model, request.inner.top_logprobs);
@@ -10409,6 +10422,7 @@ mod tests {
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                monitor: None,
             }),
             id: Some("msg-1".to_string()),
             event: None,
@@ -11067,6 +11081,7 @@ mod tests {
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                monitor: None,
             }),
             id: Some("msg-1".to_string()),
             event: None,
@@ -11161,6 +11176,7 @@ mod tests {
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                monitor: None,
             }),
             id: Some("msg-1".to_string()),
             event: None,
@@ -11576,6 +11592,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         };
         Annotated {
             id: Some("test-id".to_string()),
@@ -12727,6 +12744,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         }
     }
 

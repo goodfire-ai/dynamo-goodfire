@@ -510,6 +510,8 @@ async def async_main():
     }
     if config.migration_max_seq_len is not None:
         kwargs["migration_max_seq_len"] = config.migration_max_seq_len
+    if config.monitor_rules:
+        kwargs["monitor_rules_path"] = config.monitor_rules
 
     if config.model_name:
         kwargs["model_name"] = config.model_name

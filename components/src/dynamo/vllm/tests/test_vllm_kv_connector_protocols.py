@@ -20,12 +20,15 @@ from typing import Optional
 import pytest
 
 from dynamo.vllm.kv_connector_protocols import (
+    GOODFIRE_PROBE_KEY,
     KV_CONNECTOR_PROTOCOLS,
     KvConnectorProtocol,
     LMCacheMPConnectorProtocol,
     MooncakeConnectorProtocol,
     NixlConnectorProtocol,
     make_kv_connector_protocol,
+    merge_goodfire_probe_params,
+    strip_goodfire_probe_params,
 )
 
 pytestmark = [
@@ -578,3 +581,67 @@ def test_real_vllm_mooncake_helper_signature_is_compatible():
         f"get_mooncake_bootstrap_addr signature changed: expected at least 1 "
         f"positional arg, got {sig}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Goodfire probe PD passthrough & client-response sanitization
+# ---------------------------------------------------------------------------
+
+
+def test_goodfire_probe_merged_for_mooncake_lmcache_nixl_and_generic(fake_mooncake):
+    probe = {
+        "hash": "pack-hash-1",
+        "prefix_len": 4,
+        "last_token_id": 42,
+        "state_b64": "AQID",
+        "prompt_events": {"prompt_guard": 0.91},
+        "fired": ["prompt_guard"],
+    }
+
+    # Mooncake: merges goodfire_probe into minted params while ignoring decoy keys.
+    mc = MooncakeConnectorProtocol(_config("MooncakeConnector", engine_id="eng-mc"))
+    mc_resp = SimpleNamespace(
+        kv_transfer_params={
+            "remote_engine_id": "WRONG",
+            GOODFIRE_PROBE_KEY: probe,
+        }
+    )
+    mc_params = mc.decode_request_kv_transfer_params(mc_resp)
+    assert mc_params["remote_engine_id"] == "eng-mc"
+    assert mc_params["do_remote_prefill"] is True
+    assert mc_params[GOODFIRE_PROBE_KEY] == probe
+
+    # LMCache MP: merges goodfire_probe while ignoring decoy keys.
+    lm = LMCacheMPConnectorProtocol(_config("LMCacheMPConnector"))
+    lm_resp = SimpleNamespace(
+        kv_transfer_params={"remote_engine_id": "decoy", GOODFIRE_PROBE_KEY: probe}
+    )
+    assert lm.decode_request_kv_transfer_params(lm_resp) == {GOODFIRE_PROBE_KEY: probe}
+
+    # NIXL: forwards prefill kv_transfer_params verbatim including goodfire_probe.
+    nixl = NixlConnectorProtocol(_config("NixlConnector"))
+    nixl_payload = {"remote_engine_id": "eng-nixl", GOODFIRE_PROBE_KEY: probe}
+    nixl_resp = SimpleNamespace(kv_transfer_params=nixl_payload)
+    assert nixl.decode_request_kv_transfer_params(nixl_resp) is nixl_payload
+
+    # Generic / MoRI-IO minted decode params: merge_goodfire_probe_params preserves
+    # connector fields without mutating the input dict.
+    mori_decode = {"do_remote_prefill": True, "transfer_id": "tx-1"}
+    mori_resp = SimpleNamespace(kv_transfer_params={GOODFIRE_PROBE_KEY: probe})
+    merged = merge_goodfire_probe_params(mori_decode, mori_resp)
+    assert merged == {
+        "do_remote_prefill": True,
+        "transfer_id": "tx-1",
+        GOODFIRE_PROBE_KEY: probe,
+    }
+    assert GOODFIRE_PROBE_KEY not in mori_decode
+
+
+def test_strip_goodfire_probe_params_prevents_client_exposure():
+    assert strip_goodfire_probe_params({GOODFIRE_PROBE_KEY: {"hash": "h"}}) is None
+    assert strip_goodfire_probe_params(
+        {"remote_engine_id": "eng-1", GOODFIRE_PROBE_KEY: {"hash": "h"}}
+    ) == {"remote_engine_id": "eng-1"}
+    untouched = {"remote_engine_id": "eng-1"}
+    assert strip_goodfire_probe_params(untouched) is untouched
+    assert strip_goodfire_probe_params(None) is None

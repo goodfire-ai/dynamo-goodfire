@@ -247,6 +247,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         };
 
         Annotated {
@@ -292,6 +293,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         };
 
         Annotated {
@@ -339,6 +341,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         };
 
         Annotated {
@@ -386,6 +389,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         };
 
         Annotated {
@@ -737,6 +741,7 @@ mod tests {
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                monitor: None,
             }),
             id: Some("correlation-123".to_string()),
             event: Some("test-event".to_string()),

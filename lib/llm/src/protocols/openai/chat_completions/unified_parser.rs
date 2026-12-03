@@ -4100,6 +4100,11 @@ where
                                 source_data.inner.usage = None;
                                 source_data.nvext = None;
                                 source_data.llm_metrics = None;
+                                if source_data.monitor.is_some() {
+                                    source_data.monitor = Some(
+                                        super::MonitorChunkData::empty_monitoring(),
+                                    );
+                                }
                             }
                             record.deferred_qwen_xml_reasoning_responses.push_back(
                                 DeferredQwenXmlReasoningResponse {
@@ -4533,6 +4538,9 @@ where
                 chat.inner.usage = None;
                 chat.nvext = None;
                 chat.llm_metrics = None;
+                if chat.monitor.is_some() {
+                    chat.monitor = Some(super::MonitorChunkData::empty_monitoring());
+                }
                 response.id = None;
                 response.event = None;
                 response.comment = None;
@@ -4576,6 +4584,9 @@ where
                 if !is_last {
                     data.inner.usage = None;
                     data.nvext = None;
+                    if data.monitor.is_some() {
+                        data.monitor = Some(super::MonitorChunkData::empty_monitoring());
+                    }
                 }
                 if Some(position) != llm_metrics_position {
                     data.llm_metrics = None;
@@ -4684,6 +4695,7 @@ pub(crate) mod tests {
             prompt_logprobs: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         };
         Annotated::from_data(response)
     }
@@ -8966,6 +8978,7 @@ pub(crate) mod tests {
                 prompt_logprobs: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                monitor: None,
             };
             Annotated::from_data(response)
         }
@@ -10563,6 +10576,7 @@ pub(crate) mod tests {
                 prompt_logprobs: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                monitor: None,
             };
             Annotated::from_data(response)
         }

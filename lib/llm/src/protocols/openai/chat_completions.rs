@@ -346,9 +346,56 @@ impl ResponseOutputEvent {
     }
 }
 
+/// Exposed monitoring summary carried onto [`NvCreateChatCompletionResponse`]
+/// by the non-streaming aggregator (`choices[0].monitor_scores` and
+/// `choices[0].monitor_decisions`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MonitorResponseOutput {
+    pub scores: Option<serde_json::Value>,
+    pub decisions: Option<serde_json::Value>,
+}
+
+impl MonitorResponseOutput {
+    pub fn is_empty(&self) -> bool {
+        self.scores.is_none() && self.decisions.is_none()
+    }
+}
+
+/// Internal per-chunk monitoring carrier on [`NvCreateChatCompletionStreamResponse`].
+/// Never serialized directly; exposed fields are injected onto `choices[0]`
+/// during custom serialization.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MonitorChunkData {
+    /// Raw MMP object stripped from `engine_data.monitoring` (never serialized).
+    pub monitoring: Option<serde_json::Value>,
+    /// Exposed per-segment monitor scores (`choices[0].delta.monitor_scores`).
+    pub delta_scores: Option<serde_json::Value>,
+    /// Exposed per-choice score summary (`choices[0].monitor_scores`) on finish.
+    pub scores: Option<serde_json::Value>,
+    /// Exposed fired rules (`choices[0].monitor_decisions`) on finish.
+    pub decisions: Option<serde_json::Value>,
+}
+
+impl MonitorChunkData {
+    pub fn from_monitoring(monitoring: serde_json::Value) -> Box<Self> {
+        Box::new(Self {
+            monitoring: Some(monitoring),
+            ..Self::default()
+        })
+    }
+
+    pub fn empty_monitoring() -> Box<Self> {
+        Self::from_monitoring(serde_json::json!({}))
+    }
+
+    pub fn has_exposed_fields(&self) -> bool {
+        self.delta_scores.is_some() || self.scores.is_some() || self.decisions.is_some()
+    }
+}
+
 /// A response structure for unary chat completion responses, embedding OpenAI's
 /// `CreateChatCompletionResponse` with optional NVIDIA extension metadata.
-#[derive(ToSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(ToSchema, Deserialize, Debug, Clone, PartialEq)]
 pub struct NvCreateChatCompletionResponse {
     #[serde(skip)]
     pub response_events: Vec<ResponseOutputEvent>,
@@ -358,6 +405,46 @@ pub struct NvCreateChatCompletionResponse {
     pub prompt_logprobs: Option<Arc<crate::protocols::common::llm_backend::PromptLogprobs>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nvext: Option<serde_json::Value>,
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub monitor_output: Option<Box<MonitorResponseOutput>>,
+}
+
+impl Serialize for NvCreateChatCompletionResponse {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            #[serde(flatten)]
+            inner: &'a dynamo_protocols::types::CreateChatCompletionResponse,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            prompt_logprobs: &'a Option<Arc<crate::protocols::common::llm_backend::PromptLogprobs>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            nvext: &'a Option<serde_json::Value>,
+        }
+
+        let wire = Wire {
+            inner: &self.inner,
+            prompt_logprobs: &self.prompt_logprobs,
+            nvext: &self.nvext,
+        };
+        let Some(monitor_output) = self.monitor_output.as_deref().filter(|m| !m.is_empty()) else {
+            return wire.serialize(serializer);
+        };
+        let mut value = serde_json::to_value(&wire).map_err(serde::ser::Error::custom)?;
+        if let Some(choice) = value.pointer_mut("/choices/0").and_then(serde_json::Value::as_object_mut)
+        {
+            if let Some(scores) = &monitor_output.scores {
+                choice.insert("monitor_scores".to_string(), scores.clone());
+            }
+            if let Some(decisions) = &monitor_output.decisions {
+                choice.insert("monitor_decisions".to_string(), decisions.clone());
+            }
+        }
+        value.serialize(serializer)
+    }
 }
 
 /// Parser lifecycle evidence carried between serving components, never to OpenAI clients.
@@ -379,7 +466,7 @@ pub struct ToolCallCompletion {
 
 /// A response structure for streamed chat completions, embedding OpenAI's
 /// `CreateChatCompletionStreamResponse` with optional NVIDIA extension metadata.
-#[derive(ToSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(ToSchema, Deserialize, Debug, Clone, PartialEq)]
 pub struct NvCreateChatCompletionStreamResponse {
     #[serde(skip)]
     pub message_boundary: Option<MessageBoundary>,
@@ -410,6 +497,57 @@ pub struct NvCreateChatCompletionStreamResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schema(ignore)]
     pub model_eos: Vec<u32>,
+    /// Internal MMP carrier and exposed monitor scores/decisions.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub monitor: Option<Box<MonitorChunkData>>,
+}
+
+impl Serialize for NvCreateChatCompletionStreamResponse {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            #[serde(flatten)]
+            inner: &'a dynamo_protocols::types::CreateChatCompletionStreamResponse,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            nvext: &'a Option<serde_json::Value>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            tool_call_completion: &'a Vec<ToolCallCompletion>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            model_eos: &'a Vec<u32>,
+        }
+
+        let wire = Wire {
+            inner: &self.inner,
+            nvext: &self.nvext,
+            tool_call_completion: &self.tool_call_completion,
+            model_eos: &self.model_eos,
+        };
+        let Some(monitor) = self.monitor.as_deref().filter(|m| m.has_exposed_fields()) else {
+            return wire.serialize(serializer);
+        };
+        let mut value = serde_json::to_value(&wire).map_err(serde::ser::Error::custom)?;
+        if let Some(choice) = value.pointer_mut("/choices/0").and_then(serde_json::Value::as_object_mut)
+        {
+            if let Some(delta_scores) = &monitor.delta_scores
+                && let Some(delta) = choice
+                    .get_mut("delta")
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                delta.insert("monitor_scores".to_string(), delta_scores.clone());
+            }
+            if let Some(scores) = &monitor.scores {
+                choice.insert("monitor_scores".to_string(), scores.clone());
+            }
+            if let Some(decisions) = &monitor.decisions {
+                choice.insert("monitor_decisions".to_string(), decisions.clone());
+            }
+        }
+        value.serialize(serializer)
+    }
 }
 
 fn deserialize_prompt_logprobs<'de, D>(

@@ -1652,6 +1652,7 @@ mod tests {
             },
             prompt_logprobs: None,
             nvext: None,
+            monitor_output: None,
         };
 
         let response = chat_completion_to_anthropic_response(chat_resp, "test-model", None);
@@ -1716,6 +1717,7 @@ mod tests {
             },
             prompt_logprobs: None,
             nvext: None,
+            monitor_output: None,
         };
 
         let response = chat_completion_to_anthropic_response(chat_resp, "test-model", None);
@@ -1816,6 +1818,7 @@ mod tests {
                 },
                 prompt_logprobs: None,
                 nvext: None,
+                monitor_output: None,
             };
 
             let response = chat_completion_to_anthropic_response(chat_resp, "test-model", None);
@@ -1902,6 +1905,7 @@ mod tests {
             },
             prompt_logprobs: None,
             nvext: None,
+            monitor_output: None,
         };
 
         let response = chat_completion_to_anthropic_response(chat_resp, "test-model", None);
@@ -1945,6 +1949,7 @@ mod tests {
             nvext: Some(serde_json::json!({
                 "worker_id": {"decode_worker_id": 1}
             })),
+            monitor_output: None,
         };
 
         let response = chat_completion_to_anthropic_response(chat_resp, "test-model", None);
@@ -3109,6 +3114,7 @@ mod anthropic_types_tests {
             },
             prompt_logprobs: None,
             nvext: None,
+            monitor_output: None,
         };
         chat_completion_to_anthropic_response(chat_resp, "test-model", None)
     }

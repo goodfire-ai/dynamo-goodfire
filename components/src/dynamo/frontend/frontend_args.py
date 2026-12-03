@@ -219,6 +219,7 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
 
     migration_limit: int
     migration_max_seq_len: Optional[int]
+    monitor_rules: Optional[str] = None
     model_name: Optional[str]
     model_path: Optional[str]
     metrics_prefix: Optional[str] = None
@@ -681,6 +682,22 @@ class FrontendArgGroup(ArgGroup):
                 "Default: no limit."
             ),
             arg_type=int,
+            env=self.env,
+        )
+
+        add_argument(
+            g,
+            flag_name="--monitor-rules",
+            env_var="DYN_MONITOR_RULES",
+            default=None,
+            help=(
+                "Path to a TOML monitor rules file (goodfire-monitor). Enables "
+                "probe monitoring and LLM judges on /v1/chat/completions, "
+                "/v1/responses, and /v1/messages; supports aggregated and "
+                "disaggregated workers; refuses request migration "
+                "(--migration-limit > 0) and unmonitored model routes."
+            ),
+            arg_type=str,
             env=self.env,
         )
 

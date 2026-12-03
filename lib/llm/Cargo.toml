@@ -199,6 +199,8 @@ json-five = { version = "0.3" }
 
 # media loading in the preprocessor
 reqwest = { workspace = true }
+# Model monitoring protocol client and rules-file parser (`--monitor-rules`).
+goodfire-monitor = { git = "https://github.com/goodfire-ai/goodfire-monitor.git", rev = "39ee0af77cfcfe03c55c1c27c19ac5dfdf1a3b9e" }
 base64 = { version = "0.22" }
 image = { version = "0.25", features = ["serde"] }
 libloading = "0.8"

@@ -210,6 +210,7 @@ impl DeltaGenerator {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         }
     }
 
@@ -238,6 +239,7 @@ impl DeltaGenerator {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            monitor: None,
         }
     }
 
@@ -266,8 +268,13 @@ impl crate::protocols::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamRes
     /// * `delta` - The backend response containing generated text and metadata.
     fn choice_from_postprocessor(
         &mut self,
-        delta: crate::protocols::common::llm_backend::BackendOutput,
+        mut delta: crate::protocols::common::llm_backend::BackendOutput,
     ) -> anyhow::Result<NvCreateChatCompletionStreamResponse> {
+        // Take `engine_data.monitoring` off the worker output immediately so it
+        // never leaks into `nvext.engine_data` (even if the client asked for
+        // `nvext.extra_fields = ["engine_data"]`).
+        let monitoring = take_monitoring_from_engine_data(&mut delta.engine_data);
+
         if let Err(error) = self
             .state
             .options()
@@ -312,6 +319,10 @@ impl crate::protocols::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamRes
         // Create the streaming response.
         let index = delta.index.unwrap_or(0);
         let mut stream_response = self.create_choice(index, delta.text, finish_reason, logprobs);
+        if let Some(monitoring) = monitoring {
+            stream_response.monitor =
+                Some(super::MonitorChunkData::from_monitoring(monitoring));
+        }
         if self.tool_call_eos_enabled && delta.finish_reason == Some(common::FinishReason::EoS) {
             stream_response.model_eos.push(index);
         }
@@ -414,6 +425,21 @@ impl crate::protocols::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamRes
     fn tracker(&self) -> Option<Arc<RequestTracker>> {
         Some(self.state.tracker())
     }
+}
+
+/// Remove `monitoring` from `engine_data` so internal MMP payloads never reach
+/// `nvext.engine_data`. If `engine_data` becomes an empty object, clear it to
+/// `None` so callers asking for `nvext.extra_fields = ["engine_data"]` do not
+/// observe an empty `{}` artifact.
+fn take_monitoring_from_engine_data(
+    engine_data: &mut Option<Box<serde_json::Value>>,
+) -> Option<serde_json::Value> {
+    let obj = engine_data.as_deref_mut()?.as_object_mut()?;
+    let monitoring = obj.remove("monitoring")?;
+    if obj.is_empty() {
+        *engine_data = None;
+    }
+    Some(monitoring)
 }
 
 #[cfg(test)]

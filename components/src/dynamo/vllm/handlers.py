@@ -59,6 +59,15 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
     MultimodalEmbeddingCacheManager,
 )
 from dynamo.common.metadata_upload import _backend_metadata_upload_settings
+from dynamo.common.monitoring import (
+    WorkerMonitorSession,
+    attach_prefill_prompt_handoff,
+    extract_prompt_handoff,
+    load_worker_mmp_config,
+    resolve_worker_probe_names,
+    start_monitoring,
+    start_prefill_monitoring,
+)
 from dynamo.common.multimodal.embedding_transfer import (
     LocalEmbeddingReceiver,
     NixlReadEmbeddingReceiver,
@@ -102,6 +111,8 @@ from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.vllm.kv_connector_protocols import (
     KvConnectorProtocol,
     make_kv_connector_protocol,
+    merge_goodfire_probe_params,
+    strip_goodfire_probe_params,
 )
 from dynamo.vllm.kv_hints import publish_kv_hint_capabilities
 
@@ -3252,6 +3263,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         kv_hints=None,
         artifact_session=None,
         emit_routed_experts=True,
+        monitor_session: WorkerMonitorSession | None = None,
+        prompt_tokens_fallback: int = 0,
     ):
         try:
             # Log LoRA usage for this generation (debug level to avoid log spam)
@@ -3318,6 +3331,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     break
 
                 prepared_outputs = []
+                prompt_probe_scores = getattr(res, "prompt_probe_scores", None)
                 for output in res.outputs:
                     output_idx = getattr(output, "index", 0) or 0
                     token_ids = list(output.token_ids or [])
@@ -3326,7 +3340,20 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     ] = total_output_tokens_by_index.get(output_idx, 0) + len(token_ids)
                     finish_reason = getattr(output, "finish_reason", None)
                     stop_reason = getattr(output, "stop_reason", None)
-                    if not token_ids and not finish_reason and not stop_reason:
+                    output_probe_scores = getattr(output, "probe_scores", None)
+                    has_monitor_rows = (
+                        monitor_session is not None
+                        and monitor_session.has_new_rows(
+                            output_probe_scores,
+                            prompt_probe_scores,
+                        )
+                    )
+                    if (
+                        not token_ids
+                        and not finish_reason
+                        and not stop_reason
+                        and not has_monitor_rows
+                    ):
                         continue
                     prepared_outputs.append(
                         (output, output_idx, token_ids, finish_reason, stop_reason)
@@ -3346,7 +3373,6 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     total_output_tokens += len(token_ids)
                     out: Dict[str, Any] = {
                         "index": output_idx,
-                        "token_ids": token_ids,
                     }
                     # Capture the raw routed_experts cheaply here; serialize it
                     # only once on the final chunk (base64-encoding a tensor on
@@ -3377,6 +3403,36 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     log_probs, top_logprobs = self._extract_logprobs(
                         output, 0, tokenizer=tokenizer
                     )
+                    if monitor_session is not None:
+                        prompt_tokens = (
+                            len(res.prompt_token_ids)
+                            if res.prompt_token_ids is not None
+                            else prompt_tokens_fallback
+                        )
+                        encoder_prompt_ids = getattr(
+                            res, "encoder_prompt_token_ids", None
+                        )
+                        if encoder_prompt_ids is not None:
+                            prompt_tokens += len(encoder_prompt_ids)
+                        step = monitor_session.step(
+                            token_ids,
+                            probe_scores=getattr(output, "probe_scores", None),
+                            prompt_probe_scores=prompt_probe_scores,
+                            prompt_tokens=prompt_tokens,
+                            finished=finish_reason is not None,
+                            aborted=finish_reason == "abort",
+                            log_probs=log_probs,
+                            top_logprobs=top_logprobs,
+                        )
+                        out["token_ids"] = step.token_ids
+                        log_probs = step.log_probs
+                        top_logprobs = step.top_logprobs
+                        out.setdefault("engine_data", {})[
+                            "monitoring"
+                        ] = step.monitoring
+                    else:
+                        out["token_ids"] = token_ids
+
                     if log_probs is not None:
                         out["log_probs"] = log_probs
                     if top_logprobs is not None:
@@ -3399,9 +3455,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     if finish_reason:
                         out["finish_reason"] = normalized_finish_reason
                         if engine_prompt_token_ids is not None:
-                            out["engine_data"] = {
-                                "prompt_token_ids": list(engine_prompt_token_ids)
-                            }
+                            out.setdefault("engine_data", {})[
+                                "prompt_token_ids"
+                            ] = list(engine_prompt_token_ids)
                         # With n > 1, later samples hit the prompt blocks earlier
                         # ones just cached, and vLLM keeps the first buffered
                         # sample's count when it merges outputs, so no sample's
@@ -3419,7 +3475,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                             _attach_prompt_logprobs_engine_data(
                                 out, prompt_logprobs_payload
                             )
-                        kv_transfer_params = getattr(res, "kv_transfer_params", None)
+                        kv_transfer_params = strip_goodfire_probe_params(
+                            getattr(res, "kv_transfer_params", None)
+                        )
                         if kv_transfer_params is not None:
                             engine_data = out.setdefault("engine_data", {})
                             if isinstance(engine_data, dict):
@@ -3529,6 +3587,34 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         self._external_encoder_handoff_consumer: Optional[
             ExternalEncoderHandoffConsumer
         ] = None
+        vllm_config = getattr(self.engine_client, "vllm_config", None)
+        obs_config = getattr(vllm_config, "observability_config", None)
+        raw_mmp_config = getattr(obs_config, "mmp_config", None)
+        if not isinstance(raw_mmp_config, (str, os.PathLike)):
+            raw_mmp_config = getattr(self.engine_args, "mmp_config", None)
+        raw_probe_manifest = getattr(obs_config, "probe_manifest", None)
+        if not isinstance(raw_probe_manifest, (str, os.PathLike)):
+            raw_probe_manifest = getattr(self.engine_args, "probe_manifest", None)
+        mmp_config_path = (
+            os.fspath(raw_mmp_config)
+            if isinstance(raw_mmp_config, (str, os.PathLike))
+            else None
+        )
+        probe_manifest_path = (
+            os.fspath(raw_probe_manifest)
+            if isinstance(raw_probe_manifest, (str, os.PathLike))
+            else None
+        )
+        self._probe_names = (
+            resolve_worker_probe_names(probe_manifest_path, engine=self.engine_client)
+            if mmp_config_path is not None
+            else None
+        )
+        self._mmp_config = load_worker_mmp_config(
+            mmp_config_path,
+            probe_manifest_path,
+            probe_names=self._probe_names,
+        )
 
     async def generate(self, request, context):
         normalize_request_token_ids(request)
@@ -3856,6 +3942,43 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             logger.debug(
                 f"Using disaggregated params from prefill for request {request_id}"
             )
+
+        is_disagg_decode = mode == DisaggregationMode.DECODE or kv_params is not None
+        precomputed_prompt_events, precomputed_fired = (
+            extract_prompt_handoff(kv_params) if is_disagg_decode else (None, ())
+        )
+        supports_prompt_reduction = hasattr(
+            sampling_params, "reduce_prompt_probe_scores"
+        )
+        try:
+            monitor_session = start_monitoring(
+                self._mmp_config,
+                request,
+                n=sampling_params.n,
+                cumulative_scores=False,
+                disaggregated_decode=is_disagg_decode,
+                precomputed_prompt_events=precomputed_prompt_events,
+                precomputed_fired=precomputed_fired,
+                probe_names=getattr(self, "_probe_names", None),
+                allow_prompt_reduction=supports_prompt_reduction,
+            )
+        except ValueError as exc:
+            raise InvalidArgument(str(exc)) from exc
+        if monitor_session is not None:
+            if not hasattr(sampling_params, "return_probe_scores"):
+                raise InvalidArgument(
+                    "installed vLLM SamplingParams does not support return_probe_scores"
+                )
+            sampling_params.return_probe_scores = monitor_session.return_probe_scores
+            sampling_params.return_prompt_probe_scores = (
+                monitor_session.return_prompt_probe_scores
+            )
+            if supports_prompt_reduction:
+                sampling_params.reduce_prompt_probe_scores = (
+                    monitor_session.reduce_prompt_probe_scores
+                )
+            sampling_params.__post_init__()
+        prompt_tokens_fallback = len(_prompt_token_ids_for_engine_data(request, prompt))
         prefill_prompt_tokens_details = (
             prefill_result.get("prompt_tokens_details") if prefill_result else None
         )
@@ -4028,6 +4151,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             or want_engine_data
                             or _nvext_extra_field_requested(request, "routed_experts")
                         ),
+                        monitor_session=monitor_session,
+                        prompt_tokens_fallback=prompt_tokens_fallback,
                     ):
                         if artifact_forced_logprobs:
                             if client_logprob_width is None:
@@ -4201,6 +4326,34 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         )
 
         self._multimodal_request_processor.initialize_prefill_handoff()
+        vllm_config = getattr(self.engine_client, "vllm_config", None)
+        obs_config = getattr(vllm_config, "observability_config", None)
+        raw_mmp_config = getattr(obs_config, "mmp_config", None)
+        if not isinstance(raw_mmp_config, (str, os.PathLike)):
+            raw_mmp_config = getattr(self.engine_args, "mmp_config", None)
+        raw_probe_manifest = getattr(obs_config, "probe_manifest", None)
+        if not isinstance(raw_probe_manifest, (str, os.PathLike)):
+            raw_probe_manifest = getattr(self.engine_args, "probe_manifest", None)
+        mmp_config_path = (
+            os.fspath(raw_mmp_config)
+            if isinstance(raw_mmp_config, (str, os.PathLike))
+            else None
+        )
+        probe_manifest_path = (
+            os.fspath(raw_probe_manifest)
+            if isinstance(raw_probe_manifest, (str, os.PathLike))
+            else None
+        )
+        self._probe_names = (
+            resolve_worker_probe_names(probe_manifest_path, engine=self.engine_client)
+            if mmp_config_path is not None
+            else None
+        )
+        self._mmp_config = load_worker_mmp_config(
+            mmp_config_path,
+            probe_manifest_path,
+            probe_names=self._probe_names,
+        )
 
     async def generate(self, request, context):
         normalize_request_token_ids(request)
@@ -4250,6 +4403,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         res,
         multi_modal_data,
         mm_processor_kwargs,
+        prefill_monitor=None,
     ) -> "Dict[str, Any] | None":
         """The handoff field for the response, or None when there is no handoff.
 
@@ -4263,8 +4417,24 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             prompt_token_ids=list(res.prompt_token_ids or []),
             mm_processor_kwargs=mm_processor_kwargs,
         )
-        return self._build_disaggregated_params(
+        decode_kv_params = merge_goodfire_probe_params(
             kv_protocol.decode_request_kv_transfer_params(res),
+            res,
+        )
+        if prefill_monitor is not None and decode_kv_params is not None:
+            prompt_probe_scores = getattr(res, "prompt_probe_scores", None)
+            prompt_tokens = len(res.prompt_token_ids or [])
+            prompt_events, fired = prefill_monitor.evaluate_prompt(
+                prompt_probe_scores,
+                prompt_tokens,
+            )
+            decode_kv_params = attach_prefill_prompt_handoff(
+                decode_kv_params,
+                prompt_events,
+                fired,
+            )
+        return self._build_disaggregated_params(
+            decode_kv_params,
             embedding_params,
         )
 
@@ -4308,6 +4478,38 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         )
 
         kv_protocol = self._prefill_kv_protocol(is_local_probe, sampling_params)
+
+        prefill_monitor = None
+        if not is_local_probe:
+            supports_prompt_reduction = hasattr(
+                sampling_params, "reduce_prompt_probe_scores"
+            )
+            try:
+                prefill_monitor = start_prefill_monitoring(
+                    getattr(self, "_mmp_config", None),
+                    request,
+                    n=sampling_params.n,
+                    probe_names=getattr(self, "_probe_names", None),
+                    allow_prompt_reduction=supports_prompt_reduction,
+                )
+            except ValueError as exc:
+                raise InvalidArgument(str(exc)) from exc
+            if prefill_monitor is not None:
+                if not hasattr(sampling_params, "return_probe_scores"):
+                    raise InvalidArgument(
+                        "installed vLLM SamplingParams does not support return_probe_scores"
+                    )
+                sampling_params.return_probe_scores = (
+                    prefill_monitor.return_probe_scores
+                )
+                sampling_params.return_prompt_probe_scores = (
+                    prefill_monitor.return_prompt_probe_scores
+                )
+                if supports_prompt_reduction:
+                    sampling_params.reduce_prompt_probe_scores = (
+                        prefill_monitor.reduce_prompt_probe_scores
+                    )
+                sampling_params.__post_init__()
 
         # Extract LoRA request if present
         model_name = request.get("model")
@@ -4369,6 +4571,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                         res,
                         multi_modal_data,
                         mm_processor_kwargs,
+                        prefill_monitor=prefill_monitor,
                     ),
                     "completion_usage": BaseWorkerHandler._build_completion_usage(
                         request_output=res,

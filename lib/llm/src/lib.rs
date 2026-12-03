@@ -34,6 +34,7 @@ pub mod migration;
 pub mod mocker;
 pub mod model_card;
 pub mod model_type;
+pub mod monitor;
 pub mod namespace;
 pub mod perf;
 pub mod pool_relay;

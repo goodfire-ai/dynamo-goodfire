@@ -3127,6 +3127,7 @@ class EntrypointArgs:
         reject_media: Optional[bool] = None,
         reject_media_status_code: Optional[int] = None,
         default_chat_template_kwargs: Optional[Mapping[str, Any]] = None,
+        monitor_rules_path: Optional[str] = None,
     ) -> None:
         """
         Create EntrypointArgs.

@@ -85,6 +85,7 @@ pub struct LocalModelBuilder {
     media_decoder: Option<MediaDecoder>,
     media_fetcher: Option<MediaFetcher>,
     tensor_model_config: Option<TensorModelConfig>,
+    monitor_rules_path: Option<PathBuf>,
 }
 
 impl Default for LocalModelBuilder {
@@ -120,6 +121,7 @@ impl Default for LocalModelBuilder {
             media_decoder: Default::default(),
             media_fetcher: Default::default(),
             tensor_model_config: Default::default(),
+            monitor_rules_path: Default::default(),
         }
     }
 }
@@ -339,6 +341,11 @@ impl LocalModelBuilder {
         self
     }
 
+    pub fn monitor_rules_path(&mut self, monitor_rules_path: Option<PathBuf>) -> &mut Self {
+        self.monitor_rules_path = monitor_rules_path;
+        self
+    }
+
     /// Make an LLM ready for use:
     /// - Download it from Hugging Face or NGC if necessary
     /// - Resolve the path
@@ -409,6 +416,7 @@ impl LocalModelBuilder {
                 migration_limit: self.migration_limit,
                 migration_max_seq_len: self.migration_max_seq_len,
                 self_host_metadata: self.self_host_metadata,
+                monitor_rules_path: self.monitor_rules_path.take(),
             });
         }
 
@@ -474,6 +482,7 @@ impl LocalModelBuilder {
             migration_limit: self.migration_limit,
             migration_max_seq_len: self.migration_max_seq_len,
             self_host_metadata: self.self_host_metadata,
+            monitor_rules_path: self.monitor_rules_path.take(),
         })
     }
 }
@@ -500,6 +509,7 @@ pub struct LocalModel {
     migration_limit: u32,
     migration_max_seq_len: Option<u32>,
     self_host_metadata: bool,
+    monitor_rules_path: Option<PathBuf>,
 }
 
 /// Register a Model Deployment Card via the discovery system.
@@ -685,6 +695,10 @@ impl LocalModel {
 
     pub fn migration_max_seq_len(&self) -> Option<u32> {
         self.migration_max_seq_len
+    }
+
+    pub fn monitor_rules_path(&self) -> Option<&Path> {
+        self.monitor_rules_path.as_deref()
     }
 
     pub fn namespace(&self) -> Option<&str> {

@@ -3,6 +3,7 @@
 
 import asyncio
 import logging
+import os
 import time
 from typing import Any, AsyncGenerator, AsyncIterator, Dict, Mapping, Optional
 
@@ -16,6 +17,13 @@ from dynamo._core import Context
 from dynamo.common.backend import logprobs as _shared_logprobs
 from dynamo.common.constants import DisaggregationMode
 from dynamo.common.metadata_upload import MetadataUploader
+from dynamo.common.monitoring import (
+    WorkerMonitorSession,
+    extract_prompt_handoff,
+    load_worker_mmp_config,
+    resolve_worker_probe_names,
+    start_monitoring,
+)
 from dynamo.common.multimodal.image_loader import (
     ImageLoader,
     image_cache_scope_from_request,
@@ -29,6 +37,7 @@ from dynamo.sglang._compat import (
     filter_supported_async_generate_kwargs,
     prefill_dp_rank_kwargs,
     require_reasoning_kwargs,
+    resolved_server_args,
     routed_dp_rank_kwargs,
     supports_external_mm_hashes,
 )
@@ -596,6 +605,29 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 "Using default sampling params from model generation config: %s",
                 self._default_sampling_params,
             )
+        effective_server_args = resolved_server_args(self.config.server_args)
+        raw_mmp_config = getattr(effective_server_args, "mmp_config", None)
+        raw_probe_manifest = getattr(effective_server_args, "probe_manifest", None)
+        mmp_config_path = (
+            os.fspath(raw_mmp_config)
+            if isinstance(raw_mmp_config, (str, os.PathLike))
+            else None
+        )
+        probe_manifest_path = (
+            os.fspath(raw_probe_manifest)
+            if isinstance(raw_probe_manifest, (str, os.PathLike))
+            else None
+        )
+        self._probe_names = (
+            resolve_worker_probe_names(probe_manifest_path, engine=self.engine)
+            if mmp_config_path is not None
+            else None
+        )
+        self._mmp_config = load_worker_mmp_config(
+            mmp_config_path,
+            probe_manifest_path,
+            probe_names=self._probe_names,
+        )
         if self.serving_mode == DisaggregationMode.DECODE:
             logging.info(
                 "Decode worker handler initialized (disaggregated decode mode)"
@@ -891,6 +923,46 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         if lora_path:
             logging.debug(f"Request {context.id()} will use LoRA adapter: {lora_path}")
 
+        is_disagg_decode = self.serving_mode == DisaggregationMode.DECODE
+        supports_prompt_reduction = self._mmp_config is not None and bool(
+            filter_supported_async_generate_kwargs(
+                self.engine, {"reduce_prompt_probe_scores": True}
+            )
+        )
+        try:
+            monitor_session = start_monitoring(
+                self._mmp_config,
+                request,
+                n=sampling_params.get("n"),
+                cumulative_scores=True,
+                disaggregated_decode=is_disagg_decode,
+                probe_names=getattr(self, "_probe_names", None),
+                allow_prompt_reduction=supports_prompt_reduction,
+            )
+        except ValueError as exc:
+            raise InvalidArgument(str(exc)) from exc
+
+        probe_kwargs: Dict[str, Any] = {}
+        if monitor_session is not None:
+            if self.use_sglang_tokenizer:
+                raise InvalidArgument(
+                    "monitored requests require Dynamo token-in/token-out mode"
+                )
+            probe_kwargs = filter_supported_async_generate_kwargs(
+                self.engine,
+                {
+                    "return_probe_scores": monitor_session.return_probe_scores,
+                    "return_prompt_probe_scores": monitor_session.return_prompt_probe_scores,
+                    "reduce_prompt_probe_scores": monitor_session.reduce_prompt_probe_scores,
+                },
+            )
+            if "return_probe_scores" not in probe_kwargs:
+                raise InvalidArgument(
+                    "installed SGLang Engine.async_generate does not support "
+                    "return_probe_scores"
+                )
+        prompt_tokens_fallback = len(input_param.get("input_ids") or [])
+
         if self.serving_mode == DisaggregationMode.DECODE:
             raise_if_unextracted_multimodal(request)
             reject_unconsumed_media(
@@ -943,6 +1015,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 **routed_dp_rank_kwargs(self.engine, dp_rank),
                 lora_path=lora_path,
                 **logprob_kwargs,
+                **probe_kwargs,
                 **priority_kwargs,
                 **agent_session_kwargs(self.engine, request),
                 **kv_hint_kwargs(self.engine, request),
@@ -962,6 +1035,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     report_kv_cache_hit=not _has_parallel_prefix_warmup(
                         sampling_params
                     ),
+                    monitor_session=monitor_session,
+                    prompt_tokens_fallback=prompt_tokens_fallback,
                 ):
                     yield out
             else:
@@ -1048,6 +1123,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 **routed_dp_rank_kwargs(self.engine, dp_rank),
                 lora_path=lora_path,
                 **logprob_kwargs,
+                **probe_kwargs,
                 **priority_kwargs,
                 **agent_session_kwargs(self.engine, request),
                 **kv_hint_kwargs(self.engine, request),
@@ -1065,6 +1141,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     report_kv_cache_hit=not _has_parallel_prefix_warmup(
                         sampling_params
                     ),
+                    monitor_session=monitor_session,
+                    prompt_tokens_fallback=prompt_tokens_fallback,
                 ):
                     yield out
             else:
@@ -1176,6 +1254,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         report_kv_cache_hit: bool = True,
         prompt_logprobs_count: int | None = None,
         completion_logprobs_count: int | None = None,
+        monitor_session: WorkerMonitorSession | None = None,
+        prompt_tokens_fallback: int = 0,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Process token-based stream output.
 
@@ -1246,29 +1326,65 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
                 # With stream_output=True, output_ids contains only new tokens (disjoint)
                 output_ids = res.get("output_ids", [])
+                precomputed_prompt_events: dict[str, float] | None = None
+                precomputed_fired: tuple[str, ...] = ()
+                if monitor_session is not None:
+                    precomputed_prompt_events, precomputed_fired = (
+                        extract_prompt_handoff(meta_info)
+                    )
                 # Keep draining empty, non-final chunks after cancellation so the
                 # abort monitor can run and SGLang can finish request cleanup.
-                if not output_ids and not finish_reason:
+                has_monitor_rows = monitor_session is not None and monitor_session.has_new_rows(
+                    meta_info.get("probe_scores"),
+                    meta_info.get("prompt_probe_scores"),
+                    has_prompt_handoff=precomputed_prompt_events is not None,
+                )
+                if not output_ids and not finish_reason and not has_monitor_rows:
                     continue
 
                 if output_ids and not first_output_seen:
                     first_output_seen = True
                     context.notify_first_token()
 
-                # Pass through disjoint token segments directly
-                out["token_ids"] = output_ids
+                log_probs: Any = None
+                top_logprobs: Any = None
                 if metadata_uploader is None:
                     log_probs, top_logprobs = self._extract_logprobs(
                         meta_info,
                         return_tokens_as_token_ids=return_tokens_as_token_ids,
                         top_logprobs_num=completion_logprobs_count,
                     )
-                    if log_probs is not None:
-                        out["log_probs"] = log_probs
-                    if top_logprobs is not None:
-                        out["top_logprobs"] = top_logprobs
 
                 engine_data: dict[str, Any] = dict(res.get("engine_data") or {})
+                if monitor_session is not None:
+                    prompt_tokens = meta_info.get("prompt_tokens")
+                    if prompt_tokens is None:
+                        prompt_tokens = prompt_tokens_fallback
+                    step = monitor_session.step(
+                        output_ids,
+                        probe_scores=meta_info.get("probe_scores"),
+                        prompt_probe_scores=meta_info.get("prompt_probe_scores"),
+                        prompt_tokens=int(prompt_tokens),
+                        finished=bool(finish_reason),
+                        aborted=bool(finish_reason)
+                        and finish_reason.get("type") == "abort",
+                        log_probs=log_probs,
+                        top_logprobs=top_logprobs,
+                        precomputed_prompt_events=precomputed_prompt_events,
+                        precomputed_fired=precomputed_fired,
+                    )
+                    out["token_ids"] = step.token_ids
+                    log_probs = step.log_probs
+                    top_logprobs = step.top_logprobs
+                    engine_data["monitoring"] = step.monitoring
+                else:
+                    # Pass through disjoint token segments directly
+                    out["token_ids"] = output_ids
+
+                if log_probs is not None:
+                    out["log_probs"] = log_probs
+                if top_logprobs is not None:
+                    out["top_logprobs"] = top_logprobs
                 routed_experts = meta_info.get("routed_experts")
                 if routed_experts is not None and metadata_uploader is None:
                     # sglang >= 0.5.11 base64-encodes routed_experts upstream. It rides
