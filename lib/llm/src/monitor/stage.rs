@@ -330,13 +330,17 @@ fn to_chat_chunk(
         .map_err(|e| MonitorError::Protocol(format!("cannot serialize chat chunk: {e}")))?;
 
     if let Some(choices) = value.get_mut("choices").and_then(Value::as_array_mut)
-        && !choices.is_empty()
+        && let Some((last, rest)) = choices.split_last_mut()
         && let Some(monitoring) = monitoring
     {
-        for choice in choices {
+        // Monitored requests require n=1. Move the payload for that case.
+        for choice in rest {
             if let Some(delta) = choice.get_mut("delta").and_then(Value::as_object_mut) {
                 delta.insert("monitoring".to_owned(), monitoring.clone());
             }
+        }
+        if let Some(delta) = last.get_mut("delta").and_then(Value::as_object_mut) {
+            delta.insert("monitoring".to_owned(), monitoring);
         }
     }
 
