@@ -20,6 +20,11 @@ first-segment metadata and `{}` on quiet segments. Rule evaluation and
 MMP; requests without `events_only` retain full reporting. This is not a client
 flag and does not change standalone SGLang's MMP response format.
 
+Workers normally hold a trailing token until its probe row arrives or generation
+finishes. With `events_only` on aggregated SGLang, if all selected monitors
+check only the prompt, the worker releases tokens once prompt evaluation
+completes. The frontend still applies its configured hold and decision rules.
+
 ## Launch
 
 ### 1. Frontend

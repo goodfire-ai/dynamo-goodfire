@@ -515,7 +515,8 @@ class WorkerMonitorSession:
       ``repeat = "once"`` without requiring prompt score rows on Decode.
     - Whole-token tail hold: newly sampled token IDs whose probe score row has
       not yet arrived are held in ``_pending_tokens`` (with aligned logprobs)
-      until their score row arrives on the next engine output.
+      until their score row arrives on the next engine output. For prompt-only
+      events on aggregated SGLang, prompt evaluation suffices for release.
     - Final token release: when ``finished=True``, any remaining held token
       (such as the final EOS/stop token, which never ran through a forward
       pass) is released cleanly.
@@ -528,6 +529,7 @@ class WorkerMonitorSession:
         prompt_rows: bool,
         cumulative_scores: bool,
         has_scored_probes: bool,
+        prompt_events_only: bool = False,
         reduce_prompt_probe_scores: bool = False,
         once_monitor_names: Iterable[str] = (),
         precomputed_prompt_events: Mapping[str, float] | None = None,
@@ -541,6 +543,8 @@ class WorkerMonitorSession:
         self._prompt_rows = prompt_rows
         self._cumulative_scores = cumulative_scores
         self._has_scored_probes = has_scored_probes
+        self._prompt_events_only = prompt_events_only
+        self._prompt_evaluated = False
         self._reduce_prompt_probe_scores = bool(
             prompt_rows and reduce_prompt_probe_scores
         )
@@ -800,6 +804,11 @@ class WorkerMonitorSession:
 
         if finished or not self._has_scored_probes:
             release_count = len(self._pending_tokens)
+        elif self._prompt_events_only:
+            # The prompt envelope appears only after ChoiceMonitor has evaluated
+            # all prompt rows. No selected monitor consumes the next decode row.
+            self._prompt_evaluated |= "prompt_token_count" in monitoring
+            release_count = len(self._pending_tokens) if self._prompt_evaluated else 0
         else:
             scored_cap = min(self._total_scored_rows, self._total_generated)
             release_count = max(
@@ -931,6 +940,14 @@ def start_monitoring(
         prompt_rows=prompt_rows,
         cumulative_scores=cumulative_scores,
         has_scored_probes=has_scored_probes,
+        prompt_events_only=(
+            monitoring_req.events_only
+            and cumulative_scores
+            and prompt_rows
+            and not is_disagg
+            and bool(monitors)
+            and all(m.on == "prompt" for m in monitors)
+        ),
         reduce_prompt_probe_scores=reduce_prompt,
         once_monitor_names=once_monitor_names,
         precomputed_prompt_events=precomputed_prompt_events,

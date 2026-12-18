@@ -211,6 +211,43 @@ class WorkerMonitoringTest(unittest.TestCase):
             [t for step in full for t in step.token_ids], [10, 11, 12, 13, 14, 2]
         )
 
+    def test_prompt_events_release_only_after_prompt_is_complete(self) -> None:
+        for names, events_only, score, early in (
+            (["prompt_guard"], True, 0.9, True),
+            (["prompt_guard"], True, 0.2, True),
+            (["prompt_guard", "harm"], True, 0.9, False),
+            (["prompt_guard"], False, 0.9, False),
+        ):
+            options = {"monitors": names, "events_only": events_only}
+            session = start_monitoring(
+                self.mmp_config,
+                {"extra_args": {"monitoring": options}},
+                cumulative_scores=True,
+                probe_names=("harm", "prompt_guard"),
+                allow_prompt_reduction=False,
+            )
+            assert session is not None
+            prompt = [np.array([[0.0, 0.1]])]
+            rows = []
+            kwargs = {
+                "probe_scores": rows,
+                "prompt_probe_scores": prompt,
+                "prompt_tokens": 2,
+            }
+            self.assertEqual(session.step([10], finished=False, **kwargs).token_ids, [])
+            prompt.append(np.array([[0.0, score]]))
+            result = session.step([], finished=False, **kwargs)
+            self.assertEqual(
+                result.monitoring.get("events", {}).get("prompt_guard"),
+                score if score == 0.9 else None,
+            )
+            self.assertEqual(result.token_ids, [10] if early else [])
+            rows.append(np.array([[0.0, 0.0]]))
+            next_step = session.step([11], finished=False, **kwargs)
+            self.assertEqual(next_step.token_ids, [11] if early else [10])
+            last = session.step([], finished=True, **kwargs)
+            self.assertEqual(last.token_ids, [] if early else [11])
+
     def test_cursor_does_not_rescan_old_chunks(self) -> None:
         class History(list):
             reads = 0
