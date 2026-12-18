@@ -4,15 +4,21 @@ Dynamo runs Goodfire probe monitoring across both aggregated and disaggregated
 (Prefill/Decode) SGLang and vLLM workers.
 
 - **Python workers (`dynamo.sglang`, `dynamo.vllm`)** load probes and MMP config
-  with `goodfire-inference`, hold back the unscored trailing token ID until its
-  probe row arrives, evaluate `ChoiceMonitor.step`, and attach the MMP object on
-  `engine_data.monitoring`.
+  with `goodfire-inference`, evaluate `ChoiceMonitor.step`, and attach the MMP
+  object on `engine_data.monitoring`.
 - **Rust frontend (`dynamo.frontend`, `lib/llm/src/monitor`)** loads
   `--monitor-rules` with `goodfire-monitor`, strips `engine_data.monitoring`
   before `nvext.engine_data`, runs `MonitorSession<OpenAiChat>` on Dynamo's
   internal chat stream, calls LLM judges when configured, cancels generation on
   a `stop` action (`finish_reason: "content_filter"`), and strips all internal
   monitoring metadata before replying to clients.
+
+The frontend requests `extra_args.monitoring.events_only = true` internally.
+Workers omit raw per-token `scores` from that transport, retaining event values,
+first-segment metadata and `{}` on quiet segments. Rule evaluation and
+`expose_scores` both consume monitor events. Older workers can still send full
+MMP; requests without `events_only` retain full reporting. This is not a client
+flag and does not change standalone SGLang's MMP response format.
 
 ## Launch
 

@@ -11,10 +11,9 @@ Used by both the SGLang and vLLM decode handlers:
   ``needs_prompt_scores``, refuses ``n > 1``, and instantiates one
   ``ChoiceMonitor``.
 - On each engine output, extracts delta probe rows (slicing cumulative lists for
-  SGLang; passing through delta rows for vLLM), holds back unscored trailing
-  token IDs until their score rows arrive, releases any held final EOS/stop
-  token on ``finished=True``, runs ``ChoiceMonitor.step(...)``, and returns the
-  MMP dict to attach under ``engine_data["monitoring"]``.
+  SGLang and passing through delta rows for vLLM), evaluates
+  ``ChoiceMonitor.step(...)``, and returns the released tokens and MMP dict
+  to attach under ``engine_data["monitoring"]``.
 
 ``goodfire_inference`` is imported lazily so workers running without
 ``--mmp-config`` require no monitoring dependency.
@@ -23,7 +22,7 @@ Used by both the SGLang and vLLM decode handlers:
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 MMP_VERSION = 1
@@ -117,6 +116,7 @@ class MonitoringRequest:
 
     monitors: list[str] | None
     return_probe_scores: bool
+    events_only: bool = False
 
 
 def parse_monitoring_request(request: Mapping[str, Any]) -> MonitoringRequest | None:
@@ -147,9 +147,16 @@ def parse_monitoring_request(request: Mapping[str, Any]) -> MonitoringRequest | 
     if not isinstance(raw_return_scores, bool):
         raise ValueError("extra_args.monitoring.return_probe_scores must be a boolean")
 
+    events_only = raw.get("events_only", False)
+    if not isinstance(events_only, bool):
+        raise ValueError("extra_args.monitoring.events_only must be a boolean")
+    if events_only and raw_return_scores:
+        raise ValueError("events_only and return_probe_scores are mutually exclusive")
+
     return MonitoringRequest(
         monitors=monitors,
         return_probe_scores=raw_return_scores,
+        events_only=events_only,
     )
 
 
@@ -173,34 +180,72 @@ def _score_row_count(scores: Any) -> int:
     return max((len(values) for values in scores.values()), default=0)
 
 
-def _slice_chunk_list(chunks: Sequence[Any], start: int, end: int) -> Any:
-    """Slice rows ``[start:end]`` from a list of 2D NumPy chunks without
-    concatenating skipped prefix chunks."""
+def _concat_chunks(chunks: Sequence[Any]) -> Any:
     if not chunks:
         return None
-    if end <= start:
-        return chunks[0][:0]
-    parts: list[Any] = []
-    offset = 0
-    for chunk in chunks:
-        n = int(chunk.shape[0])
-        next_offset = offset + n
-        if next_offset <= start:
-            offset = next_offset
-            continue
-        if offset >= end:
-            break
-        lo = max(0, start - offset)
-        hi = min(n, end - offset)
-        parts.append(chunk if (lo == 0 and hi == n) else chunk[lo:hi])
-        offset = next_offset
-    if not parts:
-        return chunks[0][:0]
-    if len(parts) == 1:
-        return parts[0]
+    if len(chunks) == 1:
+        return chunks[0]
     import numpy as np
 
-    return np.concatenate(parts, axis=0)
+    return np.concatenate(chunks, axis=0)
+
+
+@dataclass
+class _ScoreCursor:
+    """Position in SGLang's append-only list of immutable score chunks.
+
+    The live list can already contain later steps. Consume only through the
+    generated-token cap, even when it falls in the middle of a chunk.
+    """
+
+    rows: int = 0
+    index: int = 0
+    offset: int = 0
+
+    def has_new(self, scores: Any) -> bool:
+        if not _is_array_chunk_list(scores):
+            return _score_row_count(scores) > self.rows
+        for i in range(self.index, len(scores)):
+            if scores[i].shape[0] > (self.offset if i == self.index else 0):
+                return True
+        return False
+
+    def take(self, scores: Any, cap: int | None = None) -> Any:
+        if not _is_array_chunk_list(scores):
+            end = _score_row_count(scores)
+            if cap is not None:
+                end = min(end, cap)
+            start = self.rows
+            if end <= start:
+                return scores[:0] if cap is not None and _is_array(scores) else None
+            self.rows = end
+            if _is_array(scores):
+                return scores[start:end]
+            return {name: list(values[start:end]) for name, values in scores.items()}
+
+        parts = []
+        while self.index < len(scores) and (cap is None or self.rows < cap):
+            chunk = scores[self.index]
+            size = int(chunk.shape[0])
+            end = size if cap is None else min(size, self.offset + cap - self.rows)
+            if end > self.offset:
+                parts.append(
+                    chunk
+                    if not self.offset and end == size
+                    else chunk[self.offset : end]
+                )
+                self.rows += end - self.offset
+            if end < size:
+                self.offset = end
+                break
+            self.index += 1
+            self.offset = 0
+        if not self.rows:
+            # Initial empty placeholders can be replaced by the first real row.
+            self.index = 0
+        if not parts and cap is not None and scores:
+            return scores[0][:0]
+        return _concat_chunks(parts)
 
 
 def _merge_step_monitoring(
@@ -383,7 +428,7 @@ class PrefillMonitorSession:
             return {}, []
         scores = prompt_probe_scores
         if _is_array_chunk_list(scores):
-            scores = _slice_chunk_list(scores, 0, _score_row_count(scores))
+            scores = _concat_chunks(scores)
             if scores is None:
                 return {}, []
         prompt_reduced = (
@@ -488,6 +533,7 @@ class WorkerMonitorSession:
         precomputed_prompt_events: Mapping[str, float] | None = None,
         precomputed_fired: Iterable[str] = (),
         emit_handoff_prompt_scores: bool = False,
+        events_only: bool = False,
         report_probes: Sequence[Any] = (),
         probe_names: Sequence[str] | None = None,
     ) -> None:
@@ -510,14 +556,15 @@ class WorkerMonitorSession:
         )
         self._prompt_events_emitted = False
         self._emit_handoff_prompt_scores = emit_handoff_prompt_scores
+        self._events_only = events_only
         self._report_probes: tuple[Any, ...] = tuple(report_probes)
         self._probe_names: tuple[str, ...] | None = (
             tuple(probe_names) if probe_names is not None else None
         )
         self._prompt_scores_emitted = False
 
-        self._prev_output_rows = 0
-        self._prev_prompt_rows = 0
+        self._output_cursor = _ScoreCursor()
+        self._prompt_cursor = _ScoreCursor()
         self._total_generated = 0
         self._total_scored_rows = 0
         self._emitted_tokens = 0
@@ -551,20 +598,15 @@ class WorkerMonitorSession:
             self._pending_prompt_events is not None or has_prompt_handoff
         ):
             return True
-        if probe_scores is not None:
-            count = _score_row_count(probe_scores)
-            if self._cumulative_scores:
-                if count > self._prev_output_rows:
-                    return True
-            elif count > 0:
-                return True
-        if self._prompt_rows and prompt_probe_scores is not None:
-            p_count = _score_row_count(prompt_probe_scores)
-            if self._cumulative_scores:
-                if p_count > self._prev_prompt_rows:
-                    return True
-            elif p_count > 0:
-                return True
+        # Delta-mode cursors stay at zero, so this also tests nonempty vLLM rows.
+        if probe_scores is not None and self._output_cursor.has_new(probe_scores):
+            return True
+        if (
+            self._prompt_rows
+            and prompt_probe_scores is not None
+            and self._prompt_cursor.has_new(prompt_probe_scores)
+        ):
+            return True
         if (
             self._emit_handoff_prompt_scores
             and not self._prompt_scores_emitted
@@ -587,7 +629,7 @@ class WorkerMonitorSession:
             total = _score_row_count(scores)
             if total == 0:
                 return None
-            scores = _slice_chunk_list(scores, 0, total)
+            scores = _concat_chunks(scores)
             if scores is None:
                 return None
         if _score_row_count(scores) == 0:
@@ -626,26 +668,14 @@ class WorkerMonitorSession:
         if probe_scores is None:
             return None, 0
         if self._cumulative_scores:
-            available = min(_score_row_count(probe_scores), self._total_generated)
-            if available < self._prev_output_rows:
-                available = self._prev_output_rows
-            start = self._prev_output_rows
-            new_rows = available - start
-            self._prev_output_rows = available
-            if _is_array(probe_scores):
-                return probe_scores[start:available], new_rows
-            if _is_array_chunk_list(probe_scores):
-                return _slice_chunk_list(probe_scores, start, available), new_rows
-            delta = {
-                name: list(values[start:available])
-                for name, values in probe_scores.items()
-            }
-            return delta, new_rows
+            start = self._output_cursor.rows
+            delta = self._output_cursor.take(probe_scores, self._total_generated)
+            return delta, self._output_cursor.rows - start
         if _is_array(probe_scores):
             return probe_scores, int(probe_scores.shape[0])
         if _is_array_chunk_list(probe_scores):
             total = _score_row_count(probe_scores)
-            return _slice_chunk_list(probe_scores, 0, total), total
+            return _concat_chunks(probe_scores), total
         delta = {name: list(values) for name, values in probe_scores.items()}
         return delta, _score_row_count(delta)
 
@@ -655,26 +685,15 @@ class WorkerMonitorSession:
     ) -> Any:
         if not self._prompt_rows or prompt_probe_scores is None:
             return None
-        available = _score_row_count(prompt_probe_scores)
         if self._cumulative_scores:
-            if available <= self._prev_prompt_rows:
-                return None
-            start = self._prev_prompt_rows
-            self._prev_prompt_rows = available
-            if _is_array(prompt_probe_scores):
-                return prompt_probe_scores[start:available]
-            if _is_array_chunk_list(prompt_probe_scores):
-                return _slice_chunk_list(prompt_probe_scores, start, available)
-            return {
-                name: list(values[start:available])
-                for name, values in prompt_probe_scores.items()
-            }
+            return self._prompt_cursor.take(prompt_probe_scores)
+        available = _score_row_count(prompt_probe_scores)
         if available == 0:
             return None
         if _is_array(prompt_probe_scores):
             return prompt_probe_scores
         if _is_array_chunk_list(prompt_probe_scores):
-            return _slice_chunk_list(prompt_probe_scores, 0, available)
+            return _concat_chunks(prompt_probe_scores)
         return {name: list(values) for name, values in prompt_probe_scores.items()}
 
     def step(
@@ -725,6 +744,11 @@ class WorkerMonitorSession:
                 segment_monitoring.pop("events", None)
 
         monitoring = _merge_step_monitoring(role_monitoring, segment_monitoring)
+        if self._events_only:
+            # Keep the monitoring envelope, including {} for eventless segments.
+            monitoring.pop("scores", None)
+            if "probes" in monitoring and not monitoring["probes"]:
+                monitoring["probes"] = [asdict(p) for p in self._report_probes]
 
         # Emit precomputed prompt events from Prefill once (when delivered on
         # chunk 0, or on the first chunk carrying them).
@@ -880,9 +904,16 @@ def start_monitoring(
             )
         )
 
+    # ChoiceMonitor checks coverage for every probe it reads or reports.
+    # Only skip reporting if the monitors already read every configured probe.
+    reported = mmp_config.probes
+    if monitoring_req.events_only and cumulative_scores and probe_names is not None:
+        active = {name for monitor in decode_monitors for name, _ in monitor.columns}
+        if all(probe.name in active for probe in reported):
+            reported = ()
     choice = mmp.ChoiceMonitor(
         decode_monitors,
-        mmp_config.probes,
+        reported,
         prompt_rows=prompt_rows,
         prompt_scores=prompt_scores,
         probe_names=probe_names,
@@ -907,6 +938,7 @@ def start_monitoring(
         emit_handoff_prompt_scores=bool(
             is_disagg and monitoring_req.return_probe_scores
         ),
+        events_only=monitoring_req.events_only,
         report_probes=mmp_config.probes,
         probe_names=probe_names,
     )

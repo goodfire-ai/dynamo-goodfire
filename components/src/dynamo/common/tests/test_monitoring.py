@@ -8,6 +8,8 @@ import pathlib
 import tempfile
 import unittest
 
+import numpy as np
+
 from dynamo.common.monitoring import (
     attach_prefill_prompt_handoff,
     extract_prompt_handoff,
@@ -109,6 +111,192 @@ class WorkerMonitoringTest(unittest.TestCase):
         bad_shape = {"extra_args": {"monitoring": "harm"}}
         with self.assertRaisesRegex(ValueError, "must be an object"):
             parse_monitoring_request(bad_shape)
+
+    def test_events_only_contract(self) -> None:
+        for invalid in (
+            {"events_only": 1},
+            {"events_only": True, "return_probe_scores": True},
+        ):
+            with self.assertRaisesRegex(ValueError, "events_only"):
+                parse_monitoring_request({"extra_args": {"monitoring": invalid}})
+        req = {
+            "extra_args": {"monitoring": {"monitors": ["harm"], "events_only": True}}
+        }
+        with self.assertRaisesRegex(ValueError, "prompt_guard"):
+            start_monitoring(
+                self.mmp_config, req, cumulative_scores=True, probe_names=("harm",)
+            )
+
+        session = start_monitoring(
+            self.mmp_config,
+            req,
+            cumulative_scores=True,
+            probe_names=("harm", "prompt_guard"),
+        )
+        assert session is not None
+        # The unselected probe cannot authorize release of a token missing its harm score.
+        with self.assertRaisesRegex(ValueError, "unequal lengths"):
+            session.step(
+                [10, 11],
+                probe_scores={"harm": [0.1], "prompt_guard": [0.1, 0.2]},
+                prompt_probe_scores=None,
+                prompt_tokens=2,
+                finished=False,
+            )
+
+    def test_cumulative_cursor_and_events_only_parity(self) -> None:
+        # One live list: future rows visible early, partial chunks, a boundary
+        # spanning multiple chunks, delayed prompt, eventless output and EOS.
+        names = ("harm", "prompt_guard")
+
+        def run(compact):
+            request = {
+                "extra_args": {
+                    "monitoring": {
+                        "monitors": ["harm", "prompt_guard", "both_once", "end_check"],
+                        "events_only": compact,
+                    }
+                }
+            }
+            session = start_monitoring(
+                self.mmp_config,
+                request,
+                cumulative_scores=True,
+                probe_names=names,
+                allow_prompt_reduction=False,
+            )
+            assert session is not None
+            prompt = [np.array([[0.1, 0.85]])]
+            history = [np.array([[0.2, 0.0], [0.8, 0.0]])]
+            results = []
+            for i, ids in enumerate(([10], [11, 12], [13], [14, 2])):
+                if i == 1:
+                    prompt.append(np.array([[0.1, 0.0]]))
+                    history.append(np.array([[0.3, 0.0]]))
+                if i == 2:
+                    history.append(np.array([[0.1, 0.0]]))
+                if i == 3:
+                    history.append(np.array([[0.95, 0.0]]))
+                self.assertTrue(session.has_new_rows(history, prompt))
+                result = session.step(
+                    ids,
+                    probe_scores=history,
+                    prompt_probe_scores=prompt,
+                    prompt_tokens=2,
+                    finished=i == 3,
+                    log_probs=[-float(t) for t in ids],
+                    top_logprobs=[[t] for t in ids],
+                )
+                if compact:
+                    self.assertNotIn("scores", result.monitoring)
+                else:
+                    result.monitoring.pop("scores", None)
+                results.append(result)
+            self.assertFalse(session.has_new_rows(history, prompt))
+            return results
+
+        full = run(False)
+        self.assertEqual(run(True), full)
+        self.assertEqual(
+            full[1].monitoring["events"],
+            {
+                "harm": 0.8,
+                "both_once": 0.8,
+                "prompt_guard": 0.85,
+            },
+        )
+        self.assertEqual(full[2].monitoring, {})
+        self.assertEqual(full[3].monitoring["events"]["end_check"], 0.95)
+        self.assertEqual(
+            [t for step in full for t in step.token_ids], [10, 11, 12, 13, 14, 2]
+        )
+
+    def test_cursor_does_not_rescan_old_chunks(self) -> None:
+        class History(list):
+            reads = 0
+
+            def __iter__(self):
+                for index in range(len(self)):
+                    yield self[index]
+
+            def __getitem__(self, index):
+                self.reads += 1
+                return super().__getitem__(index)
+
+        session = start_monitoring(
+            self.mmp_config,
+            {"extra_args": {"monitoring": {"monitors": ["harm"], "events_only": True}}},
+            cumulative_scores=True,
+            probe_names=("harm", "prompt_guard"),
+        )
+        assert session is not None
+        history = History()
+        for i in range(128):
+            history.append(np.array([[0.1, 0.0]]))
+            self.assertTrue(session.has_new_rows(history, None))
+            session.step(
+                [i],
+                probe_scores=history,
+                prompt_probe_scores=None,
+                prompt_tokens=2,
+                finished=False,
+            )
+        self.assertLess(history.reads, 10 * len(history))
+        with self.assertRaisesRegex(ValueError, "coverage mismatch"):
+            session.step(
+                [128, 129],
+                probe_scores=history,
+                prompt_probe_scores=None,
+                prompt_tokens=2,
+                finished=True,
+            )
+
+    def test_events_only_preserves_pd_handoff_and_coverage(self) -> None:
+        request = {
+            "extra_args": {
+                "monitoring": {
+                    "monitors": ["prompt_guard"],
+                    "events_only": True,
+                }
+            }
+        }
+        for cumulative in (True, False):
+            session = start_monitoring(
+                self.mmp_config,
+                request,
+                cumulative_scores=cumulative,
+                disaggregated_decode=True,
+                probe_names=("harm", "prompt_guard"),
+            )
+            assert session is not None
+            first = session.step(
+                [1],
+                probe_scores=None,
+                prompt_probe_scores=None,
+                prompt_tokens=2,
+                finished=False,
+                precomputed_prompt_events={"prompt_guard": 0.95},
+            )
+            self.assertEqual(first.monitoring["events"], {"prompt_guard": 0.95})
+            self.assertEqual(first.token_ids, [])
+            row = np.array([[0.2, 0.0]])
+            next_step = session.step(
+                [2],
+                probe_scores=[row] if cumulative else row,
+                prompt_probe_scores=None,
+                prompt_tokens=2,
+                finished=False,
+            )
+            self.assertEqual(next_step.monitoring, {})
+            self.assertEqual(next_step.token_ids, [1])
+            with self.assertRaisesRegex(ValueError, "coverage mismatch"):
+                session.step(
+                    [3],
+                    probe_scores=None,
+                    prompt_probe_scores=None,
+                    prompt_tokens=2,
+                    finished=True,
+                )
 
     def test_needs_prompt_scores_flags(self) -> None:
         out_only = {

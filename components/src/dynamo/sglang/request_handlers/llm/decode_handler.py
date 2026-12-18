@@ -1334,12 +1334,18 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     )
                 # Keep draining empty, non-final chunks after cancellation so the
                 # abort monitor can run and SGLang can finish request cleanup.
-                has_monitor_rows = monitor_session is not None and monitor_session.has_new_rows(
-                    meta_info.get("probe_scores"),
-                    meta_info.get("prompt_probe_scores"),
-                    has_prompt_handoff=precomputed_prompt_events is not None,
-                )
-                if not output_ids and not finish_reason and not has_monitor_rows:
+                if (
+                    not output_ids
+                    and not finish_reason
+                    and (
+                        monitor_session is None
+                        or not monitor_session.has_new_rows(
+                            meta_info.get("probe_scores"),
+                            meta_info.get("prompt_probe_scores"),
+                            has_prompt_handoff=precomputed_prompt_events is not None,
+                        )
+                    )
+                ):
                     continue
 
                 if output_ids and not first_output_seen:

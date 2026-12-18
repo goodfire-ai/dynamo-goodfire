@@ -286,7 +286,7 @@ async fn clean_stream_strips_monitoring_injects_context_and_drops_client_request
     // Backend received injected extra_args.monitoring and had requested_monitors dropped.
     assert_eq!(
         backend.seen_monitoring.lock().unwrap()[0],
-        Some(json!({"monitors": ["harm"], "return_probe_scores": false}))
+        Some(json!({"monitors": ["harm"], "return_probe_scores": false, "events_only": true}))
     );
     assert_eq!(backend.seen_requested_monitors.lock().unwrap()[0], false);
 }

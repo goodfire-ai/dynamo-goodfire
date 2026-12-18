@@ -118,9 +118,12 @@ impl MonitorState {
 
     /// Payload injected into `PreprocessedRequest.extra_args.monitoring`.
     pub fn worker_monitoring_request(&self) -> Value {
+        // OpenAiChat consumes events, including for expose_scores. Older
+        // workers ignore events_only and send the full MMP payload.
         json!({
             "monitors": self.registry.names(),
             "return_probe_scores": false,
+            "events_only": true,
         })
     }
 
