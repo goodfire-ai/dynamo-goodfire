@@ -1362,6 +1362,10 @@ impl HttpServiceConfigBuilder {
         };
         if monitor_state.is_some() {
             crate::monitor::MonitorState::validate_startup_constraints(config.migration_limit)?;
+            crate::monitor::MonitorState::validate_frontend_routes(
+                config.batch_gateway_url.is_some(),
+                config.enable_rl || env_is_truthy("DYN_ENABLE_RL"),
+            )?;
         }
         let state = Arc::new(State::new(
             model_manager,

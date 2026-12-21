@@ -940,6 +940,12 @@ impl ModelWatcher {
                 );
             }
         } else if card.model_input == ModelInput::Text {
+            if self.monitor_state.is_some() {
+                crate::monitor::MonitorState::validate_worker_input(
+                    card.name(),
+                    card.model_type.supports_chat(),
+                )?;
+            }
             // Text workers tokenize in the backend and can advertise multiple
             // OpenAI surfaces. Build each declared surface independently:
             // ModelType is a bitflag, so choosing one mutually-exclusive branch

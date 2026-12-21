@@ -71,10 +71,23 @@ python3 -m dynamo.vllm \
   `kv_transfer_params["goodfire_probe"]` on vLLM across NIXL, Mooncake, and
   LMCache). Decode restores fold state, runs output monitoring, and strips
   `goodfire_probe` before client responses leave the worker.
-- **Startup and request constraints:** Request migration
-  (`--migration-limit > 0`) fails startup when `--monitor-rules` is enabled.
-  Monitored requests require `n = 1` and drop any client-supplied
-  `requested_monitors`.
+- **Startup and request constraints:** With `--monitor-rules`, request
+  migration (`--migration-limit > 0`), `--batch-gateway-url`, the RL router
+  (`DYN_ENABLE_RL`), `--kserve-grpc-server` and a `--dyn-chat-processor` other
+  than `dynamo` fail startup, and a chat model whose workers take text
+  (`--use-sglang-tokenizer`, `--use-vllm-tokenizer`) is not registered, because
+  each reaches workers around the monitor or replaces Dynamo's renderer. Monitored requests require `n = 1` and
+  drop any client-supplied `requested_monitors`. A request carrying
+  `nvext.token_data`, a field outside goodfire-monitor's `chat::CHAT_FIELDS`
+  (such as `stop_token_ids`, `allowed_token_ids`, `vllm_xargs` or
+  `guided_regex`), or a `chat_template_kwargs` key other than the thinking
+  controls, is refused with 400. Keys set by `--default-chat-template-kwargs`
+  are operator config and are not checked.
+- **Control tokens in request text:** control-token spellings typed in request
+  text (such as `<|im_end|>` for Qwen or `<|user|>` for GLM) render as ordinary
+  text, so only the template's own markers become control tokens. Kimi K3 gets
+  this from its native renderer; chat templates get it from `dynamo-renderer`
+  10.4.2, with the markers that GLM-5 lists only in `tokenizer.json`.
 
 ## Client-Visible Fields
 

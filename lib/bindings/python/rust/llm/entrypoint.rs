@@ -756,6 +756,11 @@ pub fn make_engine<'p>(
     builder.chat_template_defaults(args.chat_template_defaults.clone());
     if args.monitor_rules_path.is_some() {
         dynamo_llm::monitor::MonitorState::validate_startup_constraints(args.migration_limit)
+            .and_then(|()| {
+                dynamo_llm::monitor::MonitorState::validate_chat_processor(
+                    args.chat_engine_factory.is_some(),
+                )
+            })
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
     }
     builder

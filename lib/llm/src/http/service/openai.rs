@@ -4275,6 +4275,13 @@ async fn chat_completions(
     );
 
     let nvtx_validate = dynamo_nvtx_range!("frontend.http.chat.validate");
+    if state.monitor_enabled() {
+        let client_args = crate::monitor::ClientTemplateArgs(request.chat_template_args.clone());
+        request.insert(
+            crate::monitor::CLIENT_TEMPLATE_ARGS_CONTEXT_KEY,
+            client_args,
+        );
+    }
     state
         .chat_template_defaults()
         .apply_to_request(&mut request);
@@ -5203,6 +5210,9 @@ async fn responses(
     // that the stream converter needs for faithful response reconstruction.
     let responses_ctx = unified_request.responses_context().cloned();
     let mut chat_request = unified_request.into_inner();
+    let client_args = state
+        .monitor_enabled()
+        .then(|| crate::monitor::ClientTemplateArgs(chat_request.chat_template_args.clone()));
     state
         .chat_template_defaults()
         .apply_to_request(&mut chat_request);
@@ -5229,6 +5239,12 @@ async fn responses(
         });
 
     let mut request = context.map(|mut _req| chat_request);
+    if let Some(client_args) = client_args {
+        request.insert(
+            crate::monitor::CLIENT_TEMPLATE_ARGS_CONTEXT_KEY,
+            client_args,
+        );
+    }
     if response_params.max_output_tokens.is_none() {
         request.insert(PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, true);
     }

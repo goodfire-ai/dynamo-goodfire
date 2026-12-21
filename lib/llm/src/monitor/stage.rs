@@ -53,6 +53,28 @@ impl MonitoredChatEngine {
     }
 }
 
+/// The OpenAI name of `chat_template_args`, as the monitor reads it.
+const TEMPLATE_KWARGS: &str = "chat_template_kwargs";
+
+/// Every field the client sent except `nvext`, including passthrough fields, as the monitor
+/// and its judges read them.
+pub(super) fn monitored_request(
+    request: &NvCreateChatCompletionRequest,
+) -> serde_json::Result<ChatRequest> {
+    let mut fields = match serde_json::to_value(request)? {
+        Value::Object(fields) => fields,
+        _ => serde_json::Map::new(),
+    };
+    fields.remove("nvext");
+    if let Some(args) = fields.remove("chat_template_args") {
+        fields.insert("chat_template_kwargs".to_string(), args);
+    }
+    for (key, value) in request.passthrough_extra_fields() {
+        fields.insert(key.to_string(), value.clone());
+    }
+    serde_json::from_value(Value::Object(fields))
+}
+
 #[async_trait]
 impl
     AsyncEngine<
@@ -78,10 +100,36 @@ impl
                 .as_ref()
                 .is_some_and(|o| o.include_usage);
 
-        let chat_request: ChatRequest = serde_json::to_value(&request.inner)
-            .and_then(serde_json::from_value)
+        if let Some(field) = super::caller_token_field(&request) {
+            return Err(invalid_argument_error(format!(
+                "{field} is not accepted with monitor rules: client token ids skip the \
+                 tokenization the monitors read"
+            )));
+        }
+        let mut chat_request = monitored_request(&request)
             .map_err(|e| invalid_argument_error(format!("invalid chat request: {e}")))?;
-        chat::validate_request(&chat_request).map_err(|e| invalid_argument_error(e.to_string()))?;
+        // Check the client's own template args, not the operator defaults merged into them.
+        let client_args = context
+            .get_optional::<super::ClientTemplateArgs>(super::CLIENT_TEMPLATE_ARGS_CONTEXT_KEY)
+            .ok()
+            .flatten();
+        let merged_args = client_args.as_ref().map(|client| {
+            let merged = chat_request.other.remove(TEMPLATE_KWARGS);
+            if let Some(args) = &client.0 {
+                chat_request
+                    .other
+                    .insert(TEMPLATE_KWARGS.into(), json!(args));
+            }
+            merged
+        });
+        let checked = chat::validate_request(&chat_request);
+        if let Some(merged) = merged_args {
+            chat_request.other.remove(TEMPLATE_KWARGS);
+            if let Some(merged) = merged {
+                chat_request.other.insert(TEMPLATE_KWARGS.into(), merged);
+            }
+        }
+        checked.map_err(|e| invalid_argument_error(e.to_string()))?;
 
         let request_id = {
             let id = context.id();

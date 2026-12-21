@@ -858,6 +858,230 @@ async fn judges_allow_stop_and_obey_on_error() {
     }
 }
 
+#[test]
+fn the_monitor_reads_every_client_field_but_nvext() {
+    let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+        "model": "mock",
+        "messages": [{"role": "user", "content": "hello"}],
+        "chat_template_kwargs": {"thinking": false},
+        "continue_final_message": true,
+        "add_generation_prompt": false,
+        "stop_token_ids": [7],
+        "nvext": {"annotations": ["request_id"]},
+    }))
+    .unwrap();
+    let monitored = super::stage::monitored_request(&request).unwrap();
+    assert_eq!(monitored.messages.len(), 1);
+    let fields = &monitored.other;
+    assert_eq!(fields["chat_template_kwargs"], json!({"thinking": false}));
+    assert_eq!(fields["continue_final_message"], json!(true));
+    assert_eq!(fields["add_generation_prompt"], json!(false));
+    assert_eq!(fields["stop_token_ids"], json!([7]));
+    assert!(!fields.contains_key("nvext"), "{fields:?}");
+    assert!(!fields.contains_key("chat_template_args"), "{fields:?}");
+}
+
+#[tokio::test]
+async fn the_judge_reads_the_whole_request_without_nvext() {
+    let flagged = vec![
+        make_chunk(
+            Some("sure,"),
+            Some(Role::Assistant),
+            Some(json!({"events": {"harm": 0.9}})),
+            None,
+        ),
+        make_chunk(None, None, Some(json!({})), Some(FinishReason::Stop)),
+    ];
+    let rules = parsed_rules(
+        "[judge]\nbase_url='http://judge/v1'\nmodel='judge-m'\n\
+         [[rules]]\nmonitor='harm'\naction='stop'\nthreshold=0.5\n\
+         [rules.judge]\nsystem_prompt='constitution'",
+    );
+    let judge = FakeJudge::allow();
+    let state =
+        MonitorState::with_registry(&rules, rules.registry_with(|_| Ok(judge.clone())).unwrap());
+    let engine = MonitoredChatEngine::new(
+        FakeChatEngine::new(flagged, true) as OpenAIChatCompletionsStreamingEngine,
+        state,
+    );
+    let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+        "model": "mock", "stream": true,
+        "messages": [{"role": "user", "content": "hello"}],
+        "tools": [{"type": "function", "function": {"name": "shell",
+            "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}}],
+        "response_format": {"type": "json_schema",
+            "json_schema": {"name": "plan", "schema": {"type": "object"}}},
+        "seed": 7,
+        "nvext": {"annotations": ["request_id"]},
+    }))
+    .unwrap();
+    let items = collect_stream(&engine, request).await;
+    assert_eq!(streamed_text(&items), "sure,");
+
+    let seen = judge.seen.lock().unwrap();
+    let exchange: Value =
+        serde_json::from_str(seen[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    let request = &exchange["request"];
+    // the messages travel once, as the conversation.
+    assert!(request.get("messages").is_none(), "{request}");
+    assert_eq!(
+        exchange["conversation"],
+        json!([{"role": "user", "content": "hello"}])
+    );
+    assert_eq!(request["tools"][0]["function"]["name"], json!("shell"));
+    assert_eq!(
+        request["tools"][0]["function"]["parameters"]["properties"],
+        json!({"cmd": {"type": "string"}})
+    );
+    assert_eq!(request["response_format"]["type"], json!("json_schema"));
+    assert_eq!(
+        request["response_format"]["json_schema"]["name"],
+        json!("plan")
+    );
+    assert_eq!(request["seed"], json!(7));
+    assert!(request.get("nvext").is_none(), "{request}");
+}
+
+#[tokio::test]
+async fn caller_token_ids_and_engine_fields_are_refused_before_the_worker() {
+    let backend = FakeChatEngine::new(vec![], false);
+    let engine = wrap_engine(backend.clone(), "");
+    for (field, extra) in [
+        (
+            "nvext.token_data",
+            json!({"nvext": {"token_data": [1, 2, 3]}}),
+        ),
+        ("stop_token_ids", json!({"stop_token_ids": [1]})),
+        ("allowed_token_ids", json!({"allowed_token_ids": [1, 2]})),
+        ("vllm_xargs", json!({"vllm_xargs": {"goodfire_probe": 1}})),
+        ("guided_regex", json!({"guided_regex": "a+"})),
+        ("mm_processor_kwargs", json!({"mm_processor_kwargs": {}})),
+        (
+            "chat_template_kwargs",
+            json!({"chat_template_kwargs": {"tools": []}}),
+        ),
+    ] {
+        let mut body = json!({"model": "mock", "stream": true,
+            "messages": [{"role": "user", "content": "hello"}]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(body).unwrap();
+        let err = engine.generate(Context::new(request)).await.err().unwrap();
+        assert!(err.to_string().contains(field), "{field}: {err}");
+    }
+    assert!(backend.seen_monitoring.lock().unwrap().is_empty());
+
+    // nvext with no token ids still passes.
+    let mut request = make_request(true);
+    request.nvext = Some(NvExt {
+        annotations: Some(vec!["request_id".to_string()]),
+        ..Default::default()
+    });
+    assert!(super::caller_token_field(&request).is_none());
+}
+
+#[tokio::test]
+async fn operator_template_defaults_pass_and_client_template_args_are_checked() {
+    use crate::frontend_config::ChatTemplateDefaults;
+    let mut defaults = ChatTemplateDefaults::default();
+    defaults.set_default_chat_template_kwargs(json!({"foo": 1}).as_object().cloned());
+    for (client_args, refused) in [(None, false), (Some(json!({"foo": 1})), true)] {
+        let backend = FakeChatEngine::new(
+            vec![make_chunk(
+                Some("hi"),
+                Some(Role::Assistant),
+                Some(json!({})),
+                Some(FinishReason::Stop),
+            )],
+            false,
+        );
+        let engine = wrap_engine(backend, "");
+        let mut body = json!({"model": "mock", "stream": true,
+            "messages": [{"role": "user", "content": "hello"}]});
+        if let Some(args) = &client_args {
+            body["chat_template_kwargs"] = args.clone();
+        }
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(body).unwrap();
+        // what the chat handler does when monitor rules are set
+        let mut request = Context::new(request);
+        let client = super::ClientTemplateArgs(request.chat_template_args.clone());
+        request.insert(super::CLIENT_TEMPLATE_ARGS_CONTEXT_KEY, client);
+        defaults.apply_to_request(&mut request);
+        assert_eq!(
+            request.chat_template_args.as_ref().unwrap()["foo"],
+            json!(1)
+        );
+        let result = engine.generate(request).await;
+        if refused {
+            let err = result.err().expect("the client's own kwarg is refused");
+            assert!(
+                err.to_string().contains("chat_template_kwargs `foo`"),
+                "{err}"
+            );
+        } else {
+            assert!(result.is_ok(), "an operator default is not refused");
+        }
+    }
+}
+
+#[test]
+fn responses_and_messages_keep_nvext_token_data_for_the_monitor_to_refuse() {
+    use crate::protocols::anthropic::types::AnthropicCreateMessageRequest;
+    use crate::protocols::openai::responses::NvCreateResponse;
+
+    let responses: NvCreateResponse = serde_json::from_value(
+        json!({"model": "mock", "input": "hello", "nvext": {"token_data": [1, 2]}}),
+    )
+    .unwrap();
+    let chat = NvCreateChatCompletionRequest::try_from(responses).unwrap();
+    assert_eq!(super::caller_token_field(&chat), Some("nvext.token_data"));
+
+    let messages: AnthropicCreateMessageRequest = serde_json::from_value(json!({
+        "model": "mock", "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hello"}],
+        "nvext": {"token_data": [1, 2]},
+    }))
+    .unwrap();
+    let chat = NvCreateChatCompletionRequest::try_from(messages).unwrap();
+    assert_eq!(super::caller_token_field(&chat), Some("nvext.token_data"));
+}
+
+#[test]
+fn monitor_rules_refuse_renderers_that_replace_dynamos() {
+    assert!(MonitorState::validate_chat_processor(false).is_ok());
+    let err = MonitorState::validate_chat_processor(true).unwrap_err();
+    assert!(err.to_string().contains("--dyn-chat-processor"), "{err}");
+    assert!(MonitorState::validate_worker_input("kimi", false).is_ok());
+    let err = MonitorState::validate_worker_input("kimi", true).unwrap_err();
+    assert!(err.to_string().contains("ModelInput::Tokens"), "{err}");
+}
+
+#[test]
+fn monitor_rules_refuse_the_batch_proxy_and_the_rl_router() {
+    let state = || {
+        MonitorState::from_rules(&parsed_rules(
+            "[[rules]]\nmonitor='harm'\naction='log'\nblocking=false",
+        ))
+        .unwrap()
+    };
+    let batch = HttpService::builder()
+        .batch_gateway_url(Some("http://batch".to_string()))
+        .monitor_state(Some(state()))
+        .build()
+        .err()
+        .expect("the batch proxy is not monitored");
+    assert!(batch.to_string().contains("batch"), "{batch}");
+    let rl = HttpService::builder()
+        .enable_rl(true)
+        .monitor_state(Some(state()))
+        .build()
+        .err()
+        .expect("the RL router is not monitored");
+    assert!(rl.to_string().contains("RL router"), "{rl}");
+    assert!(MonitorState::validate_frontend_routes(false, false).is_ok());
+}
+
 #[tokio::test]
 async fn http_transport_sends_bearer_token_and_maps_http_errors() {
     let seen: Arc<Mutex<Vec<(String, Option<String>, Value)>>> = Arc::default();

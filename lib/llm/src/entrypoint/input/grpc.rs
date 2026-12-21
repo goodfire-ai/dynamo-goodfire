@@ -23,6 +23,12 @@ pub async fn run(
     distributed_runtime: DistributedRuntime,
     engine_config: EngineConfig,
 ) -> anyhow::Result<()> {
+    if engine_config.local_model().monitor_rules_path().is_some() {
+        anyhow::bail!(
+            "--monitor-rules is not supported with --kserve-grpc-server: the KServe gRPC \
+             frontend serves models without the monitor"
+        );
+    }
     let router_config = engine_config.local_model().router_config();
     crate::kv_router::plugins::RouterPluginBuilder::default()
         .validate_config(&router_config.kv_router_config)?;
