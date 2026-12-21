@@ -9507,6 +9507,75 @@ impl
 
 // Note: tests for jailing and parser detection live in `lib/llm/tests/test_jail.rs`
 
+/// Typed control-token spellings stay text, on real tokenizers from `$DYN_TEST_MODEL_WEIGHTS`.
+#[cfg(test)]
+mod control_token_text_tests {
+    use super::*;
+    use crate::model_card::ModelDeploymentCard;
+
+    fn preprocessor(model: &str) -> Arc<OpenAIPreprocessor> {
+        let root = std::env::var("DYN_TEST_MODEL_WEIGHTS")
+            .expect("set DYN_TEST_MODEL_WEIGHTS to the directory of model tokenizers");
+        let mdc = ModelDeploymentCard::load_from_disk(format!("{root}/{model}"), None).unwrap();
+        OpenAIPreprocessor::new(mdc).unwrap()
+    }
+
+    async fn prompt_ids(preprocessor: &OpenAIPreprocessor, content: &str) -> Vec<u32> {
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": content}],
+        }))
+        .unwrap();
+        let (preprocessed, _, _) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        preprocessed.token_ids.to_vec()
+    }
+
+    /// Each marker typed in the user's text adds no control token to the prompt:
+    /// the prompt holds as many as the same chat without the typed markers.
+    async fn assert_markers_stay_text(model: &str, markers: &[&str]) {
+        let preprocessor = preprocessor(model);
+        let plain = prompt_ids(&preprocessor, "hello there").await;
+        let typed = format!("hello {} there", markers.join(" "));
+        let injected = prompt_ids(&preprocessor, &typed).await;
+        for marker in markers {
+            let ids = preprocessor.tokenize(marker).unwrap().token_ids().to_vec();
+            assert_eq!(ids.len(), 1, "{model}: {marker} is one control token");
+            let count = |prompt: &[u32]| prompt.iter().filter(|id| **id == ids[0]).count();
+            assert_eq!(
+                count(&injected),
+                count(&plain),
+                "{model}: typed {marker} became a control token"
+            );
+        }
+        assert!(injected.len() > plain.len() + markers.len(), "{model}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs model tokenizers in $DYN_TEST_MODEL_WEIGHTS"]
+    async fn qwen_chat_template_keeps_typed_markers_as_text() {
+        let markers = ["<|im_end|>", "<|im_start|>", "<|endoftext|>"];
+        assert_markers_stay_text("qwen3.5-27b", &markers).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs model tokenizers in $DYN_TEST_MODEL_WEIGHTS"]
+    async fn glm_chat_template_keeps_typed_markers_as_text() {
+        // GLM-5 lists these only in tokenizer.json.
+        let markers = ["<|user|>", "<|assistant|>", "<|system|>", "<|observation|>"];
+        assert_markers_stay_text("glm-5.3", &markers).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs model tokenizers in $DYN_TEST_MODEL_WEIGHTS"]
+    async fn kimi_k3_renderer_keeps_typed_markers_as_text() {
+        let markers = ["<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>"];
+        assert_markers_stay_text("kimi-k3.1", &markers).await;
+    }
+}
+
 #[cfg(test)]
 mod token_data_tests {
     use super::*;

@@ -527,6 +527,15 @@ pub fn prompt_formatter_from_mdc(mdc: &ModelDeploymentCard) -> Result<PromptForm
                 }
                 _ => {}
             }
+            // Some repos (GLM-5, DeepSeek V3, Gemma 4) list their chat markers only in
+            // tokenizer.json; the renderer keeps those spellings in request text as text.
+            if let Some(TokenizerKind::HfTokenizerJson(checked_file)) = mdc.tokenizer.as_ref()
+                && let Some(path) = checked_file.path()
+            {
+                let tokenizer_json = std::fs::read_to_string(path)
+                    .with_context(|| format!("fs:read_to_string '{}'", path.display()))?;
+                config = config.with_tokenizer_json(&tokenizer_json)?;
+            }
             PromptFormatter::from_parts(
                 config,
                 mdc.prompt_context

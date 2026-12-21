@@ -20,6 +20,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use goodfire_monitor::{MonitorRegistry, SessionConfig, chat::OpenAiChat};
+
+use crate::protocols::openai::chat_completions::NvCreateChatCompletionRequest;
 use serde_json::{Value, json};
 use tracing::info;
 
@@ -29,6 +31,13 @@ pub use stage::MonitoredChatEngine;
 /// Pipeline context key carrying `extra_args.monitoring` from [`MonitoredChatEngine`]
 /// into [`crate::preprocessor::OpenAIPreprocessor`].
 pub const MONITORING_REQUEST_CONTEXT_KEY: &str = "goodfire.monitoring";
+
+/// Pipeline context key carrying [`ClientTemplateArgs`] from the HTTP handlers into
+/// [`MonitoredChatEngine`].
+pub const CLIENT_TEMPLATE_ARGS_CONTEXT_KEY: &str = "goodfire.monitoring.client_template_args";
+
+/// The client's own `chat_template_args`, taken before operator defaults are merged in.
+pub struct ClientTemplateArgs(pub Option<std::collections::HashMap<String, Value>>);
 
 /// Client request field dropped when monitor rules are active so clients cannot
 /// override the rule set's monitor selection.
@@ -139,6 +148,56 @@ impl MonitorState {
         }
         Ok(())
     }
+
+    /// With monitor rules, refuse the batch proxy and the RL router: both reach workers
+    /// around the monitor.
+    pub fn validate_frontend_routes(batch_proxy: bool, rl_router: bool) -> anyhow::Result<()> {
+        if batch_proxy {
+            anyhow::bail!(
+                "--monitor-rules cannot be combined with the batch gateway proxy \
+                 (--batch-gateway-url): batch requests are not monitored"
+            );
+        }
+        if rl_router {
+            anyhow::bail!(
+                "--monitor-rules cannot be combined with the RL router (DYN_ENABLE_RL): \
+                 its port reaches workers without the monitor"
+            );
+        }
+        Ok(())
+    }
+
+    /// With monitor rules, refuse a non-Dynamo chat processor: it replaces the renderer that
+    /// keeps typed control tokens as text.
+    pub fn validate_chat_processor(python_chat_processor: bool) -> anyhow::Result<()> {
+        if python_chat_processor {
+            anyhow::bail!(
+                "--monitor-rules requires --dyn-chat-processor dynamo: another chat \
+                 processor renders and tokenizes the prompt in place of Dynamo's renderer"
+            );
+        }
+        Ok(())
+    }
+
+    /// With monitor rules, refuse a chat model whose workers render text themselves: that
+    /// route has no monitored stream.
+    pub fn validate_worker_input(model: &str, text_input_chat: bool) -> anyhow::Result<()> {
+        if text_input_chat {
+            anyhow::bail!(
+                "model '{model}': monitor rules need chat workers that take tokens \
+                 (ModelInput::Tokens); a text-input worker renders and tokenizes chat \
+                 itself, around the monitor"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The client token fields a monitored request may not carry: they replace the
+/// tokenization the monitors read, so the probes would score a prompt no one rendered.
+pub fn caller_token_field(request: &NvCreateChatCompletionRequest) -> Option<&'static str> {
+    let nvext = request.nvext.as_ref()?;
+    nvext.token_data.is_some().then_some("nvext.token_data")
 }
 
 /// 403 `route_not_monitored` response for model routes that do not pass through

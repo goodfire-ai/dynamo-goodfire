@@ -715,6 +715,9 @@ async fn anthropic_messages(
     let prompt_injected_reasoning =
         parsing_options.reasoning_parser.is_some() && !thinking_explicitly_disabled;
 
+    let client_args = state
+        .monitor_enabled()
+        .then(|| crate::monitor::ClientTemplateArgs(chat_request.chat_template_args.clone()));
     apply_anthropic_template_args(
         &mut chat_request,
         prompt_injected_reasoning,
@@ -722,6 +725,12 @@ async fn anthropic_messages(
     );
 
     let mut request = context.map(|_req| chat_request);
+    if let Some(client_args) = client_args {
+        request.insert(
+            crate::monitor::CLIENT_TEMPLATE_ARGS_CONTEXT_KEY,
+            client_args,
+        );
+    }
 
     // Anthropic requests are converted to the same chat request contract. Keep
     // parser activation identical to the OpenAI Chat Completions and Responses

@@ -3320,15 +3320,17 @@ dependencies = [
 
 [[package]]
 name = "dynamo-renderer"
-version = "10.4.1"
+version = "10.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4966b8af6e83e8a320406a394fdb14cbb7450d3c76d4a3fd723bf804fb4351a9"
+checksum = "305c5ce63d48834f66086c217bc821fdbef03301a891a435abf18084f7e8943d"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "chrono",
  "dynamo-protocols 10.0.1",
  "dynamo-tokenizers",
  "either",
+ "memchr",
  "minijinja",
  "minijinja-contrib",
  "serde",
@@ -3699,9 +3701,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-tokenizers"
-version = "4.3.0"
+version = "4.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e739aa01c02ecd4c2fdea59eb4b3367bd5da6e35f82c1cd36854ce886f543b62"
+checksum = "3a733cf7d77e9ce3c12e38b514ef50ffdcb68f0e7c54b2ea6d384a88338e8b14"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4684,7 +4686,7 @@ dependencies = [
 [[package]]
 name = "goodfire-monitor"
 version = "0.10.0"
-source = "git+https://github.com/goodfire-ai/goodfire-monitor.git?rev=39ee0af77cfcfe03c55c1c27c19ac5dfdf1a3b9e#39ee0af77cfcfe03c55c1c27c19ac5dfdf1a3b9e"
+source = "git+https://github.com/goodfire-ai/goodfire-monitor.git?rev=5583d72d8c3be7d1226b0ea9acd601128c9b2dc6#5583d72d8c3be7d1226b0ea9acd601128c9b2dc6"
 dependencies = [
  "futures-util",
  "http 1.4.1",
